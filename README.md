@@ -9,6 +9,12 @@ kind produced by AI coding agents and developer tooling, and lets you clean it s
   recent use and location. Levels: Safe, Low, Medium, High, Critical.
 - **Untouched files**: large files not used for N days. Access times are unreliable on some systems, so the newest of
   modified/accessed time is used (it can only make a file look more recently used).
+- **Disk map**: WinDirStat-style treemap of the whole scan (colour by file type or age), with zoom and a right-click
+  menu (open in file explorer, copy path, select for cleanup).
+- **Growth**: every completed scan is saved as a snapshot (in the local app-data folder). Compare the current scan with an
+  earlier one to see which files and folders grew, with a per-day rate. "Recently modified" lists what changed in the
+  last hours or days using only the current scan.
+- **Real disk usage**: sparse, compressed and cloud-placeholder files are measured by what they occupy on disk.
 - **Cleanup**: move to trash (default) or delete permanently, with a confirmation step and protected paths.
 - **Light / dark / system theme.**
 - **Built-in updater**: checks GitHub Releases at start-up and can install a new version in place.

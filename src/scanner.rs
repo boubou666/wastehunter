@@ -58,6 +58,8 @@ pub struct Node {
     pub size: u64,
     pub files: u64,
     pub last: Option<SystemTime>,
+    /// Newest modification time (not access time) anywhere below this node.
+    pub modified: Option<SystemTime>,
     /// Bytes in children/files too small to be kept as nodes.
     pub other: u64,
     /// Bytes per file class (see `util::file_class`) for everything below this node.
@@ -67,6 +69,8 @@ pub struct Node {
 
 #[derive(Default)]
 pub struct ScanResult {
+    /// Unix time of the snapshot saved for this scan (0 if none).
+    pub snapshot_ts: u64,
     pub tree: Vec<Node>,
     pub findings: Vec<Finding>,
     pub files: Vec<FileEntry>,
@@ -97,6 +101,7 @@ struct Stats {
     size: u64,
     files: u64,
     newest: Option<SystemTime>,
+    modified: Option<SystemTime>,
 }
 
 impl Stats {
@@ -104,6 +109,7 @@ impl Stats {
         Stats {
             size: a.size + b.size,
             files: a.files + b.files,
+            modified: a.modified.max(b.modified),
             newest: match (a.newest, b.newest) {
                 (Some(x), Some(y)) => Some(x.max(y)),
                 (x, None) => x,
@@ -164,6 +170,7 @@ pub fn scan(roots: &[PathBuf], progress: &Progress) -> ScanResult {
     let mut tree = tree;
     tree.sort_by(|a, b| b.size.cmp(&a.size));
     ScanResult {
+        snapshot_ts: 0,
         tree,
         findings,
         files,
@@ -175,7 +182,7 @@ pub fn scan(roots: &[PathBuf], progress: &Progress) -> ScanResult {
 }
 
 fn walk(dir: &Path, name: String, ctx: &Ctx) -> Node {
-    let mut node = Node { name, kind: Kind::Dir, size: 0, files: 0, last: None, other: 0, cls: [0; 9], children: Vec::new() };
+    let mut node = Node { name, kind: Kind::Dir, size: 0, files: 0, last: None, modified: None, other: 0, cls: [0; 9], children: Vec::new() };
     if ctx.progress.cancel.load(Ordering::Relaxed) {
         return node;
     }
@@ -191,6 +198,7 @@ fn walk(dir: &Path, name: String, ctx: &Ctx) -> Node {
     let mut kids: Vec<Node> = Vec::new();
     let (mut nfiles, mut nbytes) = (0u64, 0u64);
     let mut newest: Option<SystemTime> = None;
+    let mut newest_mod: Option<SystemTime> = None;
 
     for entry in rd.flatten() {
         let Ok(ft) = entry.file_type() else { continue };
@@ -209,7 +217,9 @@ fn walk(dir: &Path, name: String, ctx: &Ctx) -> Node {
             nbytes += size;
             let path = entry.path();
             let la = last_activity(&md);
+            let mt = md.modified().ok();
             newest = newest.max(la);
+            newest_mod = newest_mod.max(mt);
             let class = crate::util::file_class(name.rsplit_once('.').map(|x| x.1).unwrap_or(""));
             node.cls[class as usize] += size;
             if size >= TREE_MIN {
@@ -221,6 +231,7 @@ fn walk(dir: &Path, name: String, ctx: &Ctx) -> Node {
                     size,
                     files: 1,
                     last: la,
+                    modified: mt,
                     other: 0,
                     cls,
                     children: Vec::new(),
@@ -293,6 +304,7 @@ fn walk(dir: &Path, name: String, ctx: &Ctx) -> Node {
                 size: st.size,
                 files: st.files,
                 last: st.newest,
+                modified: st.modified,
                 other: 0,
                 cls: [0; 9],
                 children: Vec::new(),
@@ -323,6 +335,7 @@ fn walk(dir: &Path, name: String, ctx: &Ctx) -> Node {
         }
     }
     node.last = newest;
+    node.modified = kids.iter().map(|k| k.modified).fold(newest_mod, |a, b| a.max(b));
     for k in kids.iter().filter(|k| !matches!(k.kind, Kind::File { .. })) {
         for i in 0..9 {
             node.cls[i] += k.cls[i];
@@ -366,6 +379,7 @@ fn dir_stats(dir: &Path, ctx: &Ctx) -> Stats {
             st.size += crate::util::disk_size(&entry, &md);
             st.files += 1;
             let la = last_activity(&md);
+            st.modified = st.modified.max(md.modified().ok());
             st.newest = match (st.newest, la) {
                 (Some(a), Some(b)) => Some(a.max(b)),
                 (a, None) => a,

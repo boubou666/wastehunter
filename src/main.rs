@@ -3,6 +3,7 @@
 mod app;
 mod cleanup;
 mod danger;
+mod history;
 mod rules;
 mod scanner;
 mod updater;

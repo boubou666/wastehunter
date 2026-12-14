@@ -1,5 +1,6 @@
 use crate::cleanup::{self, Mode};
 use crate::danger::Level;
+use crate::history::{self, ChangeRow};
 use crate::rules::Category;
 use crate::scanner::{self, FileEntry, Finding, Kind, Node, Progress, ScanResult};
 use crate::updater::{self, UpdateState};
@@ -18,6 +19,7 @@ enum Tab {
     Waste,
     Map,
     Disk,
+    Growth,
     Untouched,
     Large,
 }
@@ -50,6 +52,19 @@ pub struct App {
     extra: HashMap<PathBuf, (u64, u8)>,
     nav: Vec<usize>,
     disk_color: DiskColor,
+    snapshots: Vec<history::SnapInfo>,
+    baseline: Option<usize>,
+    changes: Vec<ChangeRow>,
+    changes_dirty: bool,
+    base_ts: u64,
+    growth_mode: GrowthMode,
+    recent_hours: u32,
+    recent_rows: Option<(u32, Vec<ChangeRow>)>,
+    min_change_mb: u32,
+    deepest_only: bool,
+    kind_filter: KindFilter,
+    dir_filter: DirFilter,
+    change_sort: Vec<(ChangeCol, bool)>,
     color_by_danger: bool,
 
     mode: Mode,
@@ -148,6 +163,19 @@ impl App {
             extra: HashMap::new(),
             nav: Vec::new(),
             disk_color: DiskColor::Type,
+            snapshots: Vec::new(),
+            baseline: None,
+            changes: Vec::new(),
+            changes_dirty: false,
+            base_ts: 0,
+            growth_mode: GrowthMode::Since,
+            recent_hours: 24,
+            recent_rows: None,
+            min_change_mb: 50,
+            deepest_only: true,
+            kind_filter: KindFilter::All,
+            dir_filter: DirFilter::Grew,
+            change_sort: vec![(ChangeCol::Change, false)],
             color_by_danger: true,
             mode: Mode::Trash,
             confirm: false,
@@ -186,7 +214,13 @@ impl App {
         let progress = self.progress.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let res = scanner::scan(&roots, &progress);
+            let mut res = scanner::scan(&roots, &progress);
+            if !res.cancelled {
+                let ts = history::now_secs();
+                if history::save(&res.tree, &scanner::dedupe_roots(&roots), ts).is_ok() {
+                    res.snapshot_ts = ts;
+                }
+            }
             let _ = tx.send(res);
             ctx.request_repaint();
         });
@@ -209,11 +243,16 @@ impl App {
     }
 
     fn poll(&mut self) {
+        let mut scan_done = false;
         if let Some(rx) = &self.scan_rx {
             if let Ok(res) = rx.try_recv() {
                 self.result = Some(res);
-                self.scan_rx = None;
+                scan_done = true;
             }
+        }
+        if scan_done {
+            self.scan_rx = None;
+            self.after_scan();
         }
         let mut done = false;
         let msgs: Vec<(PathBuf, Result<(), String>)> = match &self.delete_rx {
@@ -247,6 +286,8 @@ impl App {
             res.findings.retain(|f| !f.path.starts_with(path));
             res.files.retain(|f| !f.path.starts_with(path));
             remove_from_tree(&mut res.tree, path);
+            self.changes_dirty = true;
+            self.recent_rows = None;
         }
     }
 
@@ -476,11 +517,15 @@ impl App {
             ui.selectable_value(&mut self.tab, Tab::Waste, "Waste");
             ui.selectable_value(&mut self.tab, Tab::Map, "Waste map");
             ui.selectable_value(&mut self.tab, Tab::Disk, "Disk map");
+            ui.selectable_value(&mut self.tab, Tab::Growth, "Growth");
             ui.selectable_value(&mut self.tab, Tab::Untouched, "Untouched files");
             ui.selectable_value(&mut self.tab, Tab::Large, "Large files");
         });
         ui.separator();
         ui.horizontal_wrapped(|ui| {
+            if self.tab == Tab::Growth {
+                return;
+            }
             if self.tab == Tab::Disk {
                 ui.label("Color by");
                 ui.selectable_value(&mut self.disk_color, DiskColor::Type, "File type");
@@ -605,6 +650,10 @@ impl App {
             self.disk_view(ui);
             return;
         }
+        if self.tab == Tab::Growth {
+            self.growth_view(ui);
+            return;
+        }
         let now = SystemTime::now();
         let dark = ui.visuals().dark_mode;
         let mut rows = collect_rows(res, self.tab, self.max_danger, self.category_filter, self.untouched_days, self.min_size_mb, now);
@@ -651,10 +700,10 @@ impl App {
                         select_all = Some(on);
                     }
                 });
-                h.col(|ui| sort_header(ui, "Danger", SortCol::Danger, &mut keys));
-                h.col(|ui| sort_header(ui, "Size", SortCol::Size, &mut keys));
-                h.col(|ui| sort_header(ui, "Last used", SortCol::Last, &mut keys));
-                h.col(|ui| sort_header(ui, "Item", SortCol::Name, &mut keys));
+                h.col(|ui| sort_header(ui, "Danger", SortCol::Danger, &mut keys, true));
+                h.col(|ui| sort_header(ui, "Size", SortCol::Size, &mut keys, false));
+                h.col(|ui| sort_header(ui, "Last used", SortCol::Last, &mut keys, true));
+                h.col(|ui| sort_header(ui, "Item", SortCol::Name, &mut keys, true));
             })
             .body(|body| {
                 body.rows(40.0, rows.len(), |mut row| {
@@ -711,6 +760,201 @@ impl App {
         for (p, on) in toggled {
             if on { self.selected.insert(p); } else { self.selected.remove(&p); }
         }
+    }
+
+    // ---- Growth ---------------------------------------------------------
+
+    fn after_scan(&mut self) {
+        let cur_ts = self.result.as_ref().map_or(0, |r| r.snapshot_ts);
+        self.snapshots = history::list().into_iter().filter(|s| s.ts != cur_ts).collect();
+        let cur_roots: Vec<PathBuf> = self
+            .result
+            .as_ref()
+            .map(|r| r.tree.iter().map(|n| PathBuf::from(&n.name)).collect())
+            .unwrap_or_default();
+        self.baseline = self
+            .snapshots
+            .iter()
+            .position(|s| s.roots.iter().any(|r| cur_roots.iter().any(|c| r.starts_with(c) || c.starts_with(r))));
+        self.changes_dirty = true;
+        self.recent_rows = None;
+    }
+
+    fn recompute_changes(&mut self) {
+        self.changes_dirty = false;
+        self.changes.clear();
+        let (Some(res), Some(bi)) = (&self.result, self.baseline) else { return };
+        let Some(info) = self.snapshots.get(bi) else { return };
+        let base = history::load(info);
+        let cur = history::flatten(&res.tree, history::SNAP_MIN);
+        let cur_roots: Vec<PathBuf> = res.tree.iter().map(|n| PathBuf::from(&n.name)).collect();
+        self.changes = history::diff(&cur, &base, &cur_roots, &info.roots);
+        self.base_ts = info.ts;
+    }
+
+    fn growth_view(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut self.growth_mode, GrowthMode::Since, "Since an earlier scan");
+            ui.selectable_value(&mut self.growth_mode, GrowthMode::Recent, "Recently modified");
+        });
+        ui.add_space(2.0);
+        match self.growth_mode {
+            GrowthMode::Since => self.growth_since(ui),
+            GrowthMode::Recent => self.growth_recent(ui),
+        }
+    }
+
+    fn change_filters(&mut self, ui: &mut egui::Ui, since: bool) {
+        ui.horizontal_wrapped(|ui| {
+            if since {
+                let before = self.dir_filter;
+                egui::ComboBox::from_id_salt("dirf")
+                    .selected_text(match self.dir_filter {
+                        DirFilter::Grew => "Growth only",
+                        DirFilter::Shrank => "Shrinkage only",
+                        DirFilter::Both => "Growth and shrinkage",
+                    })
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut self.dir_filter, DirFilter::Grew, "Growth only");
+                        ui.selectable_value(&mut self.dir_filter, DirFilter::Shrank, "Shrinkage only");
+                        ui.selectable_value(&mut self.dir_filter, DirFilter::Both, "Growth and shrinkage");
+                    });
+                if before != self.dir_filter {
+                    self.change_sort = vec![(ChangeCol::Change, self.dir_filter == DirFilter::Shrank)];
+                }
+            }
+            egui::ComboBox::from_id_salt("kindf")
+                .selected_text(match self.kind_filter {
+                    KindFilter::All => "Files and folders",
+                    KindFilter::Folders => "Folders only",
+                    KindFilter::Files => "Files only",
+                })
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut self.kind_filter, KindFilter::All, "Files and folders");
+                    ui.selectable_value(&mut self.kind_filter, KindFilter::Folders, "Folders only");
+                    ui.selectable_value(&mut self.kind_filter, KindFilter::Files, "Files only");
+                });
+            ui.label("At least");
+            ui.add(egui::Slider::new(&mut self.min_change_mb, 1..=5000).logarithmic(true).suffix(" MB"));
+            ui.checkbox(&mut self.deepest_only, "Deepest items only")
+                .on_hover_text("Hide a folder when a single item inside it explains most of its change");
+        });
+    }
+
+    fn growth_since(&mut self, ui: &mut egui::Ui) {
+        let now_s = history::now_secs();
+        if self.snapshots.is_empty() {
+            ui.add_space(24.0);
+            ui.vertical_centered(|ui| {
+                ui.label(RichText::new("No earlier scan to compare with yet").strong());
+                ui.weak("Every completed scan is saved. Scan again in a few hours or days and the growth shows up here.");
+                ui.weak("Meanwhile, \"Recently modified\" works from this scan alone.");
+            });
+            return;
+        }
+        let mut changed = false;
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Compare with");
+            let label = self
+                .baseline
+                .and_then(|i| self.snapshots.get(i))
+                .map(|s| snap_label(s, now_s))
+                .unwrap_or_else(|| "pick a scan".into());
+            egui::ComboBox::from_id_salt("baseline").selected_text(label).width(260.0).show_ui(ui, |ui| {
+                for (i, s) in self.snapshots.iter().enumerate() {
+                    if ui.selectable_label(self.baseline == Some(i), snap_label(s, now_s)).clicked() {
+                        self.baseline = Some(i);
+                        changed = true;
+                    }
+                }
+            });
+            ui.weak("closest to:");
+            for (label, secs) in [("1 hour", 3_600u64), ("6 hours", 21_600), ("1 day", 86_400), ("1 week", 604_800)] {
+                if ui.small_button(label).clicked() {
+                    let target = now_s.saturating_sub(secs);
+                    self.baseline = self
+                        .snapshots
+                        .iter()
+                        .enumerate()
+                        .min_by_key(|(_, s)| s.ts.abs_diff(target))
+                        .map(|(i, _)| i);
+                    changed = true;
+                }
+            }
+        });
+        if changed {
+            self.changes_dirty = true;
+        }
+        if self.changes_dirty {
+            self.recompute_changes();
+        }
+        self.change_filters(ui, true);
+        let Some(res) = &self.result else { return };
+        let min = self.min_change_mb as i64 * 1024 * 1024;
+        let rows: Vec<&ChangeRow> = self
+            .changes
+            .iter()
+            .filter(|r| {
+                r.change.abs() >= min
+                    && match self.dir_filter {
+                        DirFilter::Grew => r.change > 0,
+                        DirFilter::Shrank => r.change < 0,
+                        DirFilter::Both => true,
+                    }
+                    && match self.kind_filter {
+                        KindFilter::All => true,
+                        KindFilter::Folders => r.is_dir,
+                        KindFilter::Files => !r.is_dir,
+                    }
+                    && !(self.deepest_only && r.explained)
+            })
+            .collect();
+        let elapsed_days = now_s.saturating_sub(self.base_ts).max(60) as f64 / 86_400.0;
+        let net: i64 = rows.iter().filter(|r| !r.is_dir).map(|r| r.change).sum();
+        ui.weak(format!(
+            "{} items. Changes over {} ({} net across the files listed).",
+            rows.len(),
+            fmt_ago(now_s.saturating_sub(self.base_ts)).replace(" ago", ""),
+            fmt_delta(net)
+        ));
+        change_table(ui, &rows, true, &mut self.change_sort, &mut self.selected, &mut self.extra, res, elapsed_days);
+    }
+
+    fn growth_recent(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Modified in the last");
+            egui::ComboBox::from_id_salt("recentwin")
+                .selected_text(window_label(self.recent_hours))
+                .show_ui(ui, |ui| {
+                    for h in [1u32, 6, 24, 72, 168, 720] {
+                        ui.selectable_value(&mut self.recent_hours, h, window_label(h));
+                    }
+                });
+            ui.weak("Files over 1 MB; folders show how much recently modified data they hold.");
+        });
+        self.change_filters(ui, false);
+        let Some(res) = &self.result else { return };
+        let hours = self.recent_hours;
+        if self.recent_rows.as_ref().is_none_or(|(h, _)| *h != hours) {
+            let cutoff = SystemTime::now() - std::time::Duration::from_secs(hours as u64 * 3600);
+            self.recent_rows = Some((hours, history::recent(&res.tree, cutoff)));
+        }
+        let min = self.min_change_mb as i64 * 1024 * 1024;
+        let all = &self.recent_rows.as_ref().unwrap().1;
+        let rows: Vec<&ChangeRow> = all
+            .iter()
+            .filter(|r| {
+                r.change >= min
+                    && match self.kind_filter {
+                        KindFilter::All => true,
+                        KindFilter::Folders => r.is_dir,
+                        KindFilter::Files => !r.is_dir,
+                    }
+                    && !(self.deepest_only && r.explained)
+            })
+            .collect();
+        ui.weak(format!("{} items", rows.len()));
+        change_table(ui, &rows, false, &mut self.change_sort, &mut self.selected, &mut self.extra, res, 1.0);
     }
 
     fn bottom_bar(&mut self, ui: &mut egui::Ui) {
@@ -923,7 +1167,7 @@ fn stat_card(ui: &mut egui::Ui, caption: &str, value: &str, color: Option<Color3
     });
 }
 
-fn sort_header(ui: &mut egui::Ui, name: &str, me: SortCol, keys: &mut Vec<(SortCol, bool)>) {
+fn sort_header<T: PartialEq + Copy>(ui: &mut egui::Ui, name: &str, me: T, keys: &mut Vec<(T, bool)>, default_asc: bool) {
     let pos = keys.iter().position(|k| k.0 == me);
     let mut label = name.to_string();
     if let Some(p) = pos {
@@ -937,8 +1181,6 @@ fn sort_header(ui: &mut egui::Ui, name: &str, me: SortCol, keys: &mut Vec<(SortC
         .on_hover_text("Click: sort by this column\nShift+click: add as secondary sort\nCtrl+click: remove from sort");
     if resp.clicked() {
         let (shift, ctrl) = ui.input(|i| (i.modifiers.shift, i.modifiers.command));
-        // Natural first direction: safest / biggest-first would be arguable; use these defaults.
-        let default_asc = !matches!(me, SortCol::Size);
         if ctrl {
             if keys.len() > 1 {
                 keys.retain(|k| k.0 != me);
@@ -1636,6 +1878,190 @@ fn draw_disk_map(
         event = Some(e);
     }
     event
+}
+
+// ---- Growth helpers ----------------------------------------------------------
+
+#[derive(PartialEq, Clone, Copy)]
+enum GrowthMode {
+    Since,
+    Recent,
+}
+
+#[derive(PartialEq, Clone, Copy)]
+enum DirFilter {
+    Grew,
+    Shrank,
+    Both,
+}
+
+#[derive(PartialEq, Clone, Copy)]
+enum KindFilter {
+    All,
+    Folders,
+    Files,
+}
+
+#[derive(PartialEq, Clone, Copy)]
+enum ChangeCol {
+    Change,
+    Now,
+    Before,
+    Modified,
+    Name,
+}
+
+fn fmt_ago(secs: u64) -> String {
+    match secs {
+        0..=59 => "just now".into(),
+        60..=3599 => format!("{} min ago", secs / 60),
+        3600..=86_399 => format!("{} h ago", secs / 3600),
+        _ => format!("{} days ago", secs / 86_400),
+    }
+}
+
+fn window_label(h: u32) -> String {
+    match h {
+        1 => "1 hour".into(),
+        h if h < 48 => format!("{h} hours"),
+        h => format!("{} days", h / 24),
+    }
+}
+
+fn snap_label(s: &history::SnapInfo, now: u64) -> String {
+    let roots: Vec<String> = s.roots.iter().map(|r| r.display().to_string()).collect();
+    format!("{}  ({})", fmt_ago(now.saturating_sub(s.ts)), roots.join(", "))
+}
+
+fn fmt_delta(change: i64) -> String {
+    format!("{}{}", if change < 0 { "-" } else { "+" }, fmt_size(change.unsigned_abs()))
+}
+
+fn delta_color(change: i64, dark: bool) -> Color32 {
+    match (change >= 0, dark) {
+        (true, true) => Color32::from_rgb(222, 140, 96),
+        (true, false) => Color32::from_rgb(176, 82, 24),
+        (false, true) => Color32::from_rgb(110, 184, 150),
+        (false, false) => Color32::from_rgb(40, 124, 84),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn change_table(
+    ui: &mut egui::Ui,
+    rows: &[&ChangeRow],
+    since: bool,
+    keys: &mut Vec<(ChangeCol, bool)>,
+    selected: &mut HashSet<PathBuf>,
+    extra: &mut HashMap<PathBuf, (u64, u8)>,
+    res: &ScanResult,
+    elapsed_days: f64,
+) {
+    if rows.is_empty() {
+        ui.add_space(20.0);
+        ui.weak("Nothing matches the current filters.");
+        return;
+    }
+    let dark = ui.visuals().dark_mode;
+    let now = SystemTime::now();
+    let mut order: Vec<&ChangeRow> = rows.to_vec();
+    order.sort_by(|a, b| {
+        for (col, asc) in keys.iter() {
+            let o = match col {
+                ChangeCol::Change => a.change.cmp(&b.change),
+                ChangeCol::Now => a.now.cmp(&b.now),
+                ChangeCol::Before => a.before.cmp(&b.before),
+                ChangeCol::Modified => a.modified.cmp(&b.modified),
+                ChangeCol::Name => a.path.cmp(&b.path),
+            };
+            let o = if *asc { o } else { o.reverse() };
+            if o != std::cmp::Ordering::Equal {
+                return o;
+            }
+        }
+        std::cmp::Ordering::Equal
+    });
+
+    let mut toggled: Vec<(PathBuf, u64, bool)> = Vec::new();
+    let mut builder = TableBuilder::new(ui)
+        .striped(true)
+        .resizable(true)
+        .column(Column::exact(28.0))
+        .column(Column::exact(110.0))
+        .column(Column::exact(90.0));
+    builder = if since {
+        builder.column(Column::exact(90.0)).column(Column::exact(100.0))
+    } else {
+        builder.column(Column::exact(110.0))
+    };
+    builder
+        .column(Column::remainder().clip(true))
+        .header(24.0, |mut h| {
+            h.col(|_| {});
+            h.col(|ui| sort_header(ui, if since { "Change" } else { "Modified data" }, ChangeCol::Change, keys, false));
+            h.col(|ui| sort_header(ui, "Size now", ChangeCol::Now, keys, false));
+            if since {
+                h.col(|ui| sort_header(ui, "Before", ChangeCol::Before, keys, false));
+                h.col(|ui| { ui.strong("Per day"); });
+            } else {
+                h.col(|ui| sort_header(ui, "Last modified", ChangeCol::Modified, keys, false));
+            }
+            h.col(|ui| sort_header(ui, "Item", ChangeCol::Name, keys, true));
+        })
+        .body(|body| {
+            body.rows(40.0, order.len(), |mut row| {
+                let r = order[row.index()];
+                row.col(|ui| {
+                    let mut on = selected.contains(&r.path);
+                    if ui.checkbox(&mut on, "").changed() {
+                        toggled.push((r.path.clone(), r.now, r.is_dir));
+                    }
+                });
+                row.col(|ui| {
+                    let t = format!("{}{}", if r.approx { "~" } else { "" }, fmt_delta(if since { r.change } else { r.change.abs() }));
+                    let t = if since { t } else { t.trim_start_matches('+').to_string() };
+                    ui.label(RichText::new(t).strong().color(delta_color(if since { r.change } else { 1 }, dark)));
+                });
+                row.col(|ui| { ui.label(fmt_size(r.now)); });
+                if since {
+                    row.col(|ui| {
+                        if r.before == 0 { ui.weak("new"); } else { ui.label(fmt_size(r.before)); }
+                    });
+                    row.col(|ui| {
+                        let per_day = (r.change as f64 / elapsed_days) as i64;
+                        ui.label(RichText::new(format!("{}/d", fmt_delta(per_day))).color(delta_color(r.change, dark)));
+                    });
+                } else {
+                    row.col(|ui| {
+                        let secs = r.modified.and_then(|m| now.duration_since(m).ok()).map(|d| d.as_secs());
+                        ui.label(secs.map(fmt_ago).unwrap_or_else(|| "unknown".into()));
+                    });
+                }
+                row.col(|ui| {
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 1.0;
+                        let kind = if r.is_dir { "Folder" } else { "File" };
+                        ui.add(egui::Label::new(RichText::new(kind).small().weak()));
+                        let resp = ui.add(egui::Label::new(r.path.display().to_string()).truncate().sense(egui::Sense::click()));
+                        resp.clone().on_hover_text(r.path.display().to_string());
+                        resp.context_menu(|ui| {
+                            if ui.button("Open in file explorer").clicked() {
+                                crate::util::reveal_in_file_manager(&r.path);
+                                ui.close();
+                            }
+                            if ui.button("Copy path").clicked() {
+                                ui.ctx().copy_text(r.path.display().to_string());
+                                ui.close();
+                            }
+                        });
+                    });
+                });
+            });
+        });
+    for (path, size, is_dir) in toggled {
+        let danger = if is_dir { 75 } else { crate::danger::score_file(&path, None, now).0 };
+        toggle_sel(selected, extra, res, path, size, danger);
+    }
 }
 
 #[cfg(test)]
