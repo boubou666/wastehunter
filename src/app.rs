@@ -16,6 +16,7 @@ use std::time::SystemTime;
 #[derive(PartialEq, Clone, Copy)]
 enum Tab {
     Waste,
+    Map,
     Untouched,
     Large,
 }
@@ -43,6 +44,9 @@ pub struct App {
     category_filter: Option<Category>,
     untouched_days: u32,
     min_size_mb: u32,
+    sort_col: SortCol,
+    sort_asc: bool,
+    color_by_danger: bool,
 
     mode: Mode,
     confirm: bool,
@@ -135,6 +139,9 @@ impl App {
             category_filter: None,
             untouched_days: 365,
             min_size_mb: 50,
+            sort_col: SortCol::Size,
+            sort_asc: false,
+            color_by_danger: true,
             mode: Mode::Trash,
             confirm: false,
             delete_rx: None,
@@ -403,9 +410,58 @@ impl App {
         }
     }
 
+    fn overview(&mut self, ui: &mut egui::Ui) {
+        let Some(res) = &self.result else { return };
+        let total: u64 = res.findings.iter().map(|f| f.size).sum();
+        let mut by_group = [0u64; 9];
+        for f in &res.findings {
+            by_group[group_of(f.category)] += f.size;
+        }
+        by_group[8] = res.files.iter().map(|f| f.size).sum();
+        let sel = self.selected_size();
+        let freed = self.freed;
+        ui.horizontal(|ui| {
+            stat_card(ui, "Reclaimable (waste)", &fmt_size(total), None);
+            stat_card(ui, "Selected", &fmt_size(sel), Some(accent(ui.visuals().dark_mode)));
+            stat_card(ui, "Freed this session", &fmt_size(freed), None);
+            stat_card(ui, "Large files found", &fmt_size(by_group[8]), None);
+        });
+        ui.add_space(6.0);
+        // Stacked bar by category.
+        let sum: u64 = by_group.iter().sum();
+        if sum > 0 {
+            let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 14.0), egui::Sense::hover());
+            let mut x = rect.left();
+            let mut order: Vec<usize> = (0..9).filter(|&g| by_group[g] > 0).collect();
+            order.sort_by_key(|&g| std::cmp::Reverse(by_group[g]));
+            for g in &order {
+                let w = rect.width() * by_group[*g] as f32 / sum as f32;
+                let seg = egui::Rect::from_min_size(egui::pos2(x, rect.top()), egui::vec2((w - 1.0).max(0.5), rect.height()));
+                ui.painter().rect_filled(seg, 2.0, group_color(*g));
+                x += w;
+            }
+            resp.on_hover_ui(|ui| {
+                for g in &order {
+                    ui.label(format!("{}: {}", group_label(*g), fmt_size(by_group[*g])));
+                }
+            });
+            ui.add_space(2.0);
+            ui.horizontal_wrapped(|ui| {
+                for g in &order {
+                    let (r, _) = ui.allocate_exact_size(egui::vec2(9.0, 9.0), egui::Sense::hover());
+                    ui.painter().rect_filled(r, 2.0, group_color(*g));
+                    ui.label(RichText::new(format!("{} {}", group_label(*g), fmt_size(by_group[*g]))).small());
+                    ui.add_space(6.0);
+                }
+            });
+        }
+        ui.add_space(4.0);
+    }
+
     fn filter_bar(&mut self, ui: &mut egui::Ui) {
         ui.horizontal_wrapped(|ui| {
             ui.selectable_value(&mut self.tab, Tab::Waste, "Waste");
+            ui.selectable_value(&mut self.tab, Tab::Map, "Map");
             ui.selectable_value(&mut self.tab, Tab::Untouched, "Untouched files");
             ui.selectable_value(&mut self.tab, Tab::Large, "Large files");
         });
@@ -413,104 +469,91 @@ impl App {
         ui.horizontal_wrapped(|ui| {
             ui.label("Max danger");
             ui.add(egui::Slider::new(&mut self.max_danger, 0..=100));
-            match self.tab {
-                Tab::Waste => {
-                    egui::ComboBox::from_id_salt("cat")
-                        .selected_text(self.category_filter.map(|c| c.label()).unwrap_or("All categories"))
-                        .show_ui(ui, |ui| {
-                            ui.selectable_value(&mut self.category_filter, None, "All categories");
-                            for c in Category::ALL {
-                                ui.selectable_value(&mut self.category_filter, Some(c), c.label());
-                            }
-                        });
-                }
-                Tab::Untouched => {
-                    ui.label("Not used for");
-                    ui.add(egui::Slider::new(&mut self.untouched_days, 30..=1825).suffix(" days"));
-                    ui.label("Min size");
-                    ui.add(egui::Slider::new(&mut self.min_size_mb, 5..=2000).logarithmic(true).suffix(" MB"));
-                }
-                Tab::Large => {
-                    ui.label("Min size");
-                    ui.add(egui::Slider::new(&mut self.min_size_mb, 5..=2000).logarithmic(true).suffix(" MB"));
-                }
+            if matches!(self.tab, Tab::Waste | Tab::Map) {
+                egui::ComboBox::from_id_salt("cat")
+                    .selected_text(self.category_filter.map(|c| c.label()).unwrap_or("All categories"))
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut self.category_filter, None, "All categories");
+                        for c in Category::ALL {
+                            ui.selectable_value(&mut self.category_filter, Some(c), c.label());
+                        }
+                    });
+            }
+            if self.tab == Tab::Untouched {
+                ui.label("Not used for");
+                ui.add(egui::Slider::new(&mut self.untouched_days, 30..=1825).suffix(" days"));
+            }
+            if self.tab != Tab::Waste {
+                ui.label("Files over");
+                ui.add(egui::Slider::new(&mut self.min_size_mb, 5..=2000).logarithmic(true).suffix(" MB"));
+            }
+            if self.tab == Tab::Map {
+                ui.separator();
+                ui.label("Color by");
+                ui.selectable_value(&mut self.color_by_danger, true, "Danger");
+                ui.selectable_value(&mut self.color_by_danger, false, "Category");
             }
         });
     }
 
     fn results_table(&mut self, ui: &mut egui::Ui) {
         let Some(res) = &self.result else {
-            ui.add_space(30.0);
+            ui.add_space(40.0);
             ui.vstack_center("Select disks or folders on the left, then press Scan.");
             return;
         };
         let now = SystemTime::now();
         let dark = ui.visuals().dark_mode;
-
-        struct Row<'a> {
-            path: &'a Path,
-            size: u64,
-            danger: u8,
-            last: Option<SystemTime>,
-            title: String,
-            reasons: &'a [String],
-        }
-        let mut rows: Vec<Row> = Vec::new();
-        match self.tab {
-            Tab::Waste => {
-                for f in res.findings.iter().filter(|f| f.danger <= self.max_danger && self.category_filter.is_none_or(|c| c == f.category)) {
-                    rows.push(finding_row(f));
-                }
-            }
-            Tab::Untouched | Tab::Large => {
-                let min = self.min_size_mb as u64 * 1024 * 1024;
-                for f in res.files.iter().filter(|f| f.size >= min && f.danger <= self.max_danger) {
-                    if self.tab == Tab::Untouched && age_days(f.last_activity, now).is_none_or(|d| d < self.untouched_days as u64) {
-                        continue;
-                    }
-                    rows.push(file_row(f));
-                }
-                if self.tab == Tab::Untouched {
-                    rows.sort_by_key(|r| r.last);
-                }
-            }
-        }
-
-        fn finding_row(f: &Finding) -> Row<'_> {
-            Row { path: &f.path, size: f.size, danger: f.danger, last: f.last_activity,
-                  title: format!("{}  ·  {}  ·  {} files", f.rule_name, f.category.label(), f.file_count), reasons: &f.reasons }
-        }
-        fn file_row(f: &FileEntry) -> Row<'_> {
-            Row { path: &f.path, size: f.size, danger: f.danger, last: f.last_activity, title: "File".into(), reasons: &f.reasons }
-        }
+        let mut rows = collect_rows(res, self.tab, self.max_danger, self.category_filter, self.untouched_days, self.min_size_mb, now);
 
         if rows.is_empty() {
             ui.add_space(20.0);
             ui.weak("Nothing matches the current filters.");
             return;
         }
+
+        if self.tab == Tab::Map {
+            let total: u64 = rows.iter().map(|r| r.size).sum();
+            ui.weak(format!("{} items, {}. Click a tile to select it; hover for details.", rows.len(), fmt_size(total)));
+            if let Some(p) = draw_treemap(ui, &rows, &self.selected, self.color_by_danger, dark) {
+                if !self.selected.remove(&p) {
+                    self.selected.insert(p);
+                }
+            }
+            return;
+        }
+
+        let (mut col, mut asc) = (self.sort_col, self.sort_asc);
+        sort_rows(&mut rows, col, asc);
         let total: u64 = rows.iter().map(|r| r.size).sum();
         ui.weak(format!("{} items, {}", rows.len(), fmt_size(total)));
 
         let mut toggled: Vec<(PathBuf, bool)> = Vec::new();
+        let all_selected = rows.iter().all(|r| self.selected.contains(r.path));
+        let mut select_all: Option<bool> = None;
         let selected = &self.selected;
         TableBuilder::new(ui)
             .striped(true)
             .resizable(true)
             .column(Column::exact(28.0))
-            .column(Column::exact(90.0))
-            .column(Column::exact(80.0))
             .column(Column::exact(100.0))
+            .column(Column::exact(90.0))
+            .column(Column::exact(110.0))
             .column(Column::remainder().clip(true))
-            .header(22.0, |mut h| {
-                h.col(|_| {});
-                h.col(|ui| { ui.strong("Danger"); });
-                h.col(|ui| { ui.strong("Size"); });
-                h.col(|ui| { ui.strong("Last used"); });
-                h.col(|ui| { ui.strong("Item"); });
+            .header(24.0, |mut h| {
+                h.col(|ui| {
+                    let mut on = all_selected;
+                    if ui.checkbox(&mut on, "").on_hover_text("Select / deselect all visible").changed() {
+                        select_all = Some(on);
+                    }
+                });
+                h.col(|ui| sort_header(ui, "Danger", SortCol::Danger, &mut col, &mut asc));
+                h.col(|ui| sort_header(ui, "Size", SortCol::Size, &mut col, &mut asc));
+                h.col(|ui| sort_header(ui, "Last used", SortCol::Last, &mut col, &mut asc));
+                h.col(|ui| sort_header(ui, "Item", SortCol::Name, &mut col, &mut asc));
             })
             .body(|body| {
-                body.rows(38.0, rows.len(), |mut row| {
+                body.rows(40.0, rows.len(), |mut row| {
                     let r = &rows[row.index()];
                     let level = Level::from_score(r.danger);
                     row.col(|ui| {
@@ -520,7 +563,7 @@ impl App {
                         }
                     });
                     row.col(|ui| {
-                        let resp = ui.label(RichText::new(format!("{} {}", level.label(), r.danger)).color(danger_color(level, dark)).strong());
+                        let resp = pill(ui, &format!("{} {}", level.label(), r.danger), danger_color(level, dark));
                         resp.on_hover_ui(|ui| {
                             ui.set_max_width(420.0);
                             ui.strong(format!("Danger {}/100: {}", r.danger, level.label()));
@@ -529,18 +572,29 @@ impl App {
                             }
                         });
                     });
-                    row.col(|ui| { ui.label(fmt_size(r.size)); });
+                    row.col(|ui| { ui.label(RichText::new(fmt_size(r.size)).strong()); });
                     row.col(|ui| { ui.label(fmt_age(age_days(r.last, now))); });
                     row.col(|ui| {
                         ui.vertical(|ui| {
                             ui.spacing_mut().item_spacing.y = 1.0;
-                            ui.add(egui::Label::new(RichText::new(&r.title).small().weak()).truncate());
+                            ui.horizontal(|ui| {
+                                let (sq, _) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
+                                ui.painter().rect_filled(sq, 2.0, group_color(r.group));
+                                ui.add(egui::Label::new(RichText::new(&r.title).small().weak()).truncate());
+                            });
                             ui.add(egui::Label::new(r.path.display().to_string()).truncate())
                                 .on_hover_text(r.path.display().to_string());
                         });
                     });
                 });
             });
+        self.sort_col = col;
+        self.sort_asc = asc;
+        if let Some(on) = select_all {
+            for r in &rows {
+                if on { self.selected.insert(r.path.to_path_buf()); } else { self.selected.remove(r.path); }
+            }
+        }
         for (p, on) in toggled {
             if on { self.selected.insert(p); } else { self.selected.remove(&p); }
         }
@@ -552,11 +606,12 @@ impl App {
         ui.horizontal(|ui| {
             if ui.button("Select safe items").on_hover_text("Selects every visible item with a Safe score (20 or less)").clicked() {
                 if let Some(res) = &self.result {
-                    if self.tab == Tab::Waste {
+                    if matches!(self.tab, Tab::Waste | Tab::Map) {
                         for f in res.findings.iter().filter(|f| f.danger <= 20 && self.category_filter.is_none_or(|c| c == f.category)) {
                             self.selected.insert(f.path.clone());
                         }
-                    } else {
+                    }
+                    if self.tab != Tab::Waste {
                         for f in res.files.iter().filter(|f| f.danger <= 20 && f.size >= self.min_size_mb as u64 * 1024 * 1024) {
                             self.selected.insert(f.path.clone());
                         }
@@ -661,11 +716,340 @@ impl eframe::App for App {
             ui.add_space(4.0);
         });
         egui::CentralPanel::default().show(ui, |ui| {
+            self.overview(ui);
             self.filter_bar(ui);
             self.results_table(ui);
         });
         if self.confirm {
             self.confirm_dialog(ui);
+        }
+    }
+}
+
+// ---- Rows, sorting, colors, treemap -----------------------------------------
+
+#[derive(PartialEq, Clone, Copy)]
+enum SortCol {
+    Danger,
+    Size,
+    Last,
+    Name,
+}
+
+struct Row<'a> {
+    path: &'a Path,
+    size: u64,
+    danger: u8,
+    last: Option<SystemTime>,
+    title: String,
+    group: usize,
+    reasons: &'a [String],
+}
+
+fn group_of(c: Category) -> usize {
+    Category::ALL.iter().position(|x| *x == c).unwrap_or(0)
+}
+
+fn group_label(g: usize) -> &'static str {
+    Category::ALL.get(g).map(|c| c.label()).unwrap_or("Large files")
+}
+
+fn group_color(g: usize) -> Color32 {
+    const P: [(u8, u8, u8); 9] = [
+        (122, 104, 168), // agent data
+        (74, 134, 168),  // dependencies
+        (88, 150, 130),  // build output
+        (176, 150, 80),  // caches
+        (180, 104, 104), // models
+        (150, 110, 150), // experiments
+        (130, 140, 90),  // temp
+        (120, 126, 136), // logs
+        (96, 112, 150),  // large files
+    ];
+    let (r, g2, b) = P[g.min(8)];
+    Color32::from_rgb(r, g2, b)
+}
+
+fn accent(dark: bool) -> Color32 {
+    if dark { Color32::from_rgb(120, 155, 200) } else { Color32::from_rgb(52, 90, 140) }
+}
+
+/// Continuous muted green -> amber -> red.
+fn danger_gradient(d: u8) -> Color32 {
+    let lerp = |a: (u8, u8, u8), b: (u8, u8, u8), t: f32| {
+        let f = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t) as u8;
+        (f(a.0, b.0), f(a.1, b.1), f(a.2, b.2))
+    };
+    let (g, a, r) = ((72, 138, 96), (196, 158, 70), (188, 78, 78));
+    let (x, y, z) = if d <= 50 { lerp(g, a, d as f32 / 50.0) } else { lerp(a, r, (d - 50) as f32 / 50.0) };
+    Color32::from_rgb(x, y, z)
+}
+
+fn pill(ui: &mut egui::Ui, text: &str, color: Color32) -> egui::Response {
+    egui::Frame::new()
+        .fill(color.gamma_multiply(0.18))
+        .stroke(egui::Stroke::new(1.0, color.gamma_multiply(0.5)))
+        .corner_radius(10)
+        .inner_margin(egui::Margin::symmetric(8, 2))
+        .show(ui, |ui| ui.label(RichText::new(text).color(color).strong().small()))
+        .response
+}
+
+fn stat_card(ui: &mut egui::Ui, caption: &str, value: &str, color: Option<Color32>) {
+    egui::Frame::group(ui.style()).inner_margin(egui::Margin::symmetric(12, 8)).show(ui, |ui| {
+        ui.set_min_width(130.0);
+        ui.vertical(|ui| {
+            let mut t = RichText::new(value).size(20.0).strong();
+            if let Some(c) = color {
+                t = t.color(c);
+            }
+            ui.label(t);
+            ui.label(RichText::new(caption).small().weak());
+        });
+    });
+}
+
+fn sort_header(ui: &mut egui::Ui, name: &str, me: SortCol, col: &mut SortCol, asc: &mut bool) {
+    let active = *col == me;
+    let arrow = if !active { "" } else if *asc { " ↑" } else { " ↓" };
+    let text = RichText::new(format!("{name}{arrow}")).strong();
+    if ui.add(egui::Button::new(text).frame(false)).on_hover_text("Click to sort").clicked() {
+        if active {
+            *asc = !*asc;
+        } else {
+            *col = me;
+            *asc = matches!(me, SortCol::Name | SortCol::Last); // oldest / A-Z first; big & dangerous first otherwise
+        }
+    }
+}
+
+fn sort_rows(rows: &mut [Row], col: SortCol, asc: bool) {
+    match col {
+        SortCol::Danger => rows.sort_by_key(|r| r.danger),
+        SortCol::Size => rows.sort_by_key(|r| r.size),
+        SortCol::Last => rows.sort_by_key(|r| r.last),
+        SortCol::Name => rows.sort_by_cached_key(|r| r.path.to_string_lossy().to_lowercase()),
+    }
+    if !asc {
+        rows.reverse();
+    }
+}
+
+fn collect_rows(
+    res: &ScanResult,
+    tab: Tab,
+    max_danger: u8,
+    cat: Option<Category>,
+    days: u32,
+    min_mb: u32,
+    now: SystemTime,
+) -> Vec<Row<'_>> {
+    let mut rows = Vec::new();
+    if matches!(tab, Tab::Waste | Tab::Map) {
+        for f in res.findings.iter().filter(|f| f.danger <= max_danger && cat.is_none_or(|c| c == f.category)) {
+            rows.push(Row {
+                path: &f.path,
+                size: f.size,
+                danger: f.danger,
+                last: f.last_activity,
+                title: format!("{}  ·  {}  ·  {} files", f.rule_name, f.category.label(), f.file_count),
+                group: group_of(f.category),
+                reasons: &f.reasons,
+            });
+        }
+    }
+    if tab != Tab::Waste {
+        let min = min_mb as u64 * 1024 * 1024;
+        for f in res.files.iter().filter(|f| f.size >= min && f.danger <= max_danger) {
+            if tab == Tab::Untouched && age_days(f.last_activity, now).is_none_or(|d| d < days as u64) {
+                continue;
+            }
+            // Map shows waste + files, but "Map" with a category filter hides loose files.
+            if tab == Tab::Map && cat.is_some() {
+                continue;
+            }
+            rows.push(Row {
+                path: &f.path,
+                size: f.size,
+                danger: f.danger,
+                last: f.last_activity,
+                title: "Large file".into(),
+                group: 8,
+                reasons: &f.reasons,
+            });
+        }
+    }
+    rows
+}
+
+/// Squarified treemap: returns one rect per size (sizes must be sorted descending, > 0).
+fn squarify(sizes: &[f64], mut r: egui::Rect) -> Vec<egui::Rect> {
+    let n = sizes.len();
+    let mut out = vec![egui::Rect::NOTHING; n];
+    let total: f64 = sizes.iter().sum();
+    if n == 0 || total <= 0.0 || r.width() < 1.0 || r.height() < 1.0 {
+        return out;
+    }
+    let scale = (r.width() as f64 * r.height() as f64) / total;
+    let areas: Vec<f64> = sizes.iter().map(|s| s * scale).collect();
+    let worst = |row: &[f64], sum: f64, short: f64| {
+        let max = row.iter().cloned().fold(f64::MIN, f64::max);
+        let min = row.iter().cloned().fold(f64::MAX, f64::min);
+        (short * short * max / (sum * sum)).max(sum * sum / (short * short * min))
+    };
+    let mut i = 0;
+    while i < n {
+        let short = r.width().min(r.height()) as f64;
+        let mut j = i + 1;
+        let mut sum = areas[i];
+        let mut cur = worst(&areas[i..j], sum, short);
+        while j < n {
+            let ns = sum + areas[j];
+            let w = worst(&areas[i..=j], ns, short);
+            if w > cur {
+                break;
+            }
+            sum = ns;
+            cur = w;
+            j += 1;
+        }
+        let thick = (sum / short) as f32;
+        if r.width() >= r.height() {
+            let mut y = r.top();
+            for k in i..j {
+                let h = (areas[k] / sum * short) as f32;
+                out[k] = egui::Rect::from_min_size(egui::pos2(r.left(), y), egui::vec2(thick, h));
+                y += h;
+            }
+            r.min.x += thick;
+        } else {
+            let mut x = r.left();
+            for k in i..j {
+                let w = (areas[k] / sum * short) as f32;
+                out[k] = egui::Rect::from_min_size(egui::pos2(x, r.top()), egui::vec2(w, thick));
+                x += w;
+            }
+            r.min.y += thick;
+        }
+        i = j;
+    }
+    out
+}
+
+/// Draws the treemap; returns the path of a clicked tile.
+fn draw_treemap(
+    ui: &mut egui::Ui,
+    rows: &[Row],
+    selected: &HashSet<PathBuf>,
+    by_danger: bool,
+    dark: bool,
+) -> Option<PathBuf> {
+    let (resp, painter) = ui.allocate_painter(ui.available_size(), egui::Sense::click());
+    let area = resp.rect;
+    painter.rect_filled(area, 3.0, ui.visuals().extreme_bg_color);
+
+    let mut groups: Vec<(usize, Vec<usize>, f64)> = Vec::new();
+    for g in 0..9 {
+        let idx: Vec<usize> = (0..rows.len()).filter(|&i| rows[i].group == g && rows[i].size > 0).collect();
+        if !idx.is_empty() {
+            let t = idx.iter().map(|&i| rows[i].size as f64).sum();
+            groups.push((g, idx, t));
+        }
+    }
+    groups.sort_by(|a, b| b.2.partial_cmp(&a.2).unwrap());
+    let sizes: Vec<f64> = groups.iter().map(|g| g.2).collect();
+    let grects = squarify(&sizes, area.shrink(2.0));
+
+    let pointer = resp.hover_pos();
+    let mut hovered: Option<usize> = None;
+    let text_on = Color32::from_rgb(245, 245, 245);
+    let font = egui::FontId::proportional(11.0);
+
+    for ((g, idx, _), grect) in groups.iter().zip(grects) {
+        let grect = grect.shrink(1.5);
+        if grect.width() < 4.0 || grect.height() < 4.0 {
+            continue;
+        }
+        let header_h = if grect.height() > 46.0 && grect.width() > 70.0 { 16.0 } else { 0.0 };
+        if header_h > 0.0 {
+            painter.with_clip_rect(grect).text(
+                grect.left_top() + egui::vec2(3.0, 1.0),
+                egui::Align2::LEFT_TOP,
+                group_label(*g),
+                egui::FontId::proportional(11.0),
+                group_color(*g).gamma_multiply(if dark { 1.5 } else { 1.0 }),
+            );
+        }
+        let inner = egui::Rect::from_min_max(grect.left_top() + egui::vec2(0.0, header_h), grect.right_bottom());
+        let mut order = idx.clone();
+        order.sort_by_key(|&i| std::cmp::Reverse(rows[i].size));
+        let sz: Vec<f64> = order.iter().map(|&i| rows[i].size as f64).collect();
+        for (&i, tile) in order.iter().zip(squarify(&sz, inner)) {
+            let tile = tile.shrink(1.0);
+            if tile.width() < 2.0 || tile.height() < 2.0 {
+                continue;
+            }
+            let r = &rows[i];
+            let base = if by_danger { danger_gradient(r.danger) } else { group_color(r.group) };
+            let is_hover = pointer.is_some_and(|p| tile.contains(p));
+            if is_hover {
+                hovered = Some(i);
+            }
+            let fill = if is_hover { base.gamma_multiply(1.0) } else { base.gamma_multiply(0.82) };
+            painter.rect_filled(tile, 2.0, fill);
+            if selected.contains(r.path) {
+                painter.rect_stroke(tile, 2.0, egui::Stroke::new(2.5, Color32::WHITE), egui::StrokeKind::Inside);
+                painter.rect_stroke(tile.shrink(2.5), 1.0, egui::Stroke::new(1.0, Color32::from_black_alpha(160)), egui::StrokeKind::Inside);
+            } else if is_hover {
+                painter.rect_stroke(tile, 2.0, egui::Stroke::new(1.5, text_on), egui::StrokeKind::Inside);
+            }
+            if tile.width() > 60.0 && tile.height() > 30.0 {
+                let name = {
+                    let leaf = r.path.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+                    match r.path.parent().and_then(|p| p.file_name()) {
+                        Some(par) => format!("{}\\{}", par.to_string_lossy(), leaf),
+                        None => leaf,
+                    }
+                };
+                let p = painter.with_clip_rect(tile.shrink(1.0));
+                p.text(tile.left_top() + egui::vec2(5.0, 3.0), egui::Align2::LEFT_TOP, name, font.clone(), text_on);
+                p.text(tile.left_top() + egui::vec2(5.0, 17.0), egui::Align2::LEFT_TOP, fmt_size(r.size), font.clone(), text_on.gamma_multiply(0.8));
+            }
+        }
+    }
+
+    let mut clicked = None;
+    if let Some(i) = hovered {
+        let r = &rows[i];
+        if resp.clicked() {
+            clicked = Some(r.path.to_path_buf());
+        }
+        let level = Level::from_score(r.danger);
+        resp.on_hover_ui_at_pointer(|ui| {
+            ui.set_max_width(420.0);
+            ui.strong(r.path.display().to_string());
+            ui.label(&r.title);
+            ui.label(format!("{}  ·  last used {}", fmt_size(r.size), fmt_age(age_days(r.last, SystemTime::now()))));
+            ui.colored_label(danger_color(level, ui.visuals().dark_mode), format!("Danger {} ({})", r.danger, level.label()));
+            ui.weak("Click to select / deselect");
+        });
+    }
+    clicked
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn squarify_fills_area_without_overlap() {
+        let area = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(400.0, 300.0));
+        let sizes = [50.0, 30.0, 10.0, 6.0, 4.0];
+        let rects = squarify(&sizes, area);
+        let total: f32 = rects.iter().map(|r| r.width() * r.height()).sum();
+        assert!((total - 120_000.0).abs() < 50.0, "{total}");
+        for r in &rects {
+            assert!(area.expand(0.5).contains_rect(*r));
         }
     }
 }
