@@ -1,0 +1,15 @@
+[package]
+name = "wastehunter"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+dirs = "7.0.0"
+eframe = "0.38.0"
+egui = "0.38.0"
+egui_extras = "0.38.0"
+rayon = "1.12.0"
+rfd = "0.18.0"
+self_update = { version = "1.4.0", default-features = false, features = ["github", "reqwest", "rustls", "archive-tar", "compression-tar-gz", "archive-zip", "compression-zip-deflate"] }
+sysinfo = "0.40.5"
+trash = "5.4.2"
