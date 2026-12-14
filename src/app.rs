@@ -1,12 +1,12 @@
 use crate::cleanup::{self, Mode};
 use crate::danger::Level;
 use crate::rules::Category;
-use crate::scanner::{self, FileEntry, Finding, Progress, ScanResult};
+use crate::scanner::{self, FileEntry, Finding, Kind, Node, Progress, ScanResult};
 use crate::updater::{self, UpdateState};
 use crate::util::{age_days, fmt_age, fmt_size};
 use egui::{Color32, RichText, ThemePreference};
 use egui_extras::{Column, TableBuilder};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::{channel, Receiver};
@@ -17,6 +17,7 @@ use std::time::SystemTime;
 enum Tab {
     Waste,
     Map,
+    Disk,
     Untouched,
     Large,
 }
@@ -44,8 +45,11 @@ pub struct App {
     category_filter: Option<Category>,
     untouched_days: u32,
     min_size_mb: u32,
-    sort_col: SortCol,
-    sort_asc: bool,
+    sort_keys: Vec<(SortCol, bool)>,
+    ctx_target: Option<CtxTarget>,
+    extra: HashMap<PathBuf, (u64, u8)>,
+    nav: Vec<usize>,
+    disk_color: DiskColor,
     color_by_danger: bool,
 
     mode: Mode,
@@ -139,8 +143,11 @@ impl App {
             category_filter: None,
             untouched_days: 365,
             min_size_mb: 50,
-            sort_col: SortCol::Size,
-            sort_asc: false,
+            sort_keys: vec![(SortCol::Size, false)],
+            ctx_target: None,
+            extra: HashMap::new(),
+            nav: Vec::new(),
+            disk_color: DiskColor::Type,
             color_by_danger: true,
             mode: Mode::Trash,
             confirm: false,
@@ -170,6 +177,8 @@ impl App {
         self.progress = Arc::new(Progress::default());
         self.result = None;
         self.selected.clear();
+        self.extra.clear();
+        self.nav.clear();
         self.freed = 0;
         self.errors.clear();
         let (tx, rx) = channel();
@@ -219,6 +228,7 @@ impl App {
                     Err(e) => self.errors.push(format!("{}: {}", path.display(), e)),
                 }
                 self.selected.remove(&path);
+                self.extra.remove(&path);
                 if self.delete_pending == 0 {
                     done = true;
                 }
@@ -236,6 +246,7 @@ impl App {
             self.freed += freed;
             res.findings.retain(|f| !f.path.starts_with(path));
             res.files.retain(|f| !f.path.starts_with(path));
+            remove_from_tree(&mut res.tree, path);
         }
     }
 
@@ -243,12 +254,14 @@ impl App {
         let Some(res) = &self.result else { return 0 };
         res.findings.iter().filter(|f| self.selected.contains(&f.path)).map(|f| f.size).sum::<u64>()
             + res.files.iter().filter(|f| self.selected.contains(&f.path)).map(|f| f.size).sum::<u64>()
+            + self.extra.iter().filter(|(p, _)| self.selected.contains(*p)).map(|(_, v)| v.0).sum::<u64>()
     }
 
     fn max_selected_danger(&self) -> u8 {
         let Some(res) = &self.result else { return 0 };
         res.findings.iter().filter(|f| self.selected.contains(&f.path)).map(|f| f.danger)
             .chain(res.files.iter().filter(|f| self.selected.contains(&f.path)).map(|f| f.danger))
+            .chain(self.extra.iter().filter(|(p, _)| self.selected.contains(*p)).map(|(_, v)| v.1))
             .max().unwrap_or(0)
     }
 
@@ -461,12 +474,21 @@ impl App {
     fn filter_bar(&mut self, ui: &mut egui::Ui) {
         ui.horizontal_wrapped(|ui| {
             ui.selectable_value(&mut self.tab, Tab::Waste, "Waste");
-            ui.selectable_value(&mut self.tab, Tab::Map, "Map");
+            ui.selectable_value(&mut self.tab, Tab::Map, "Waste map");
+            ui.selectable_value(&mut self.tab, Tab::Disk, "Disk map");
             ui.selectable_value(&mut self.tab, Tab::Untouched, "Untouched files");
             ui.selectable_value(&mut self.tab, Tab::Large, "Large files");
         });
         ui.separator();
         ui.horizontal_wrapped(|ui| {
+            if self.tab == Tab::Disk {
+                ui.label("Color by");
+                ui.selectable_value(&mut self.disk_color, DiskColor::Type, "File type");
+                ui.selectable_value(&mut self.disk_color, DiskColor::Age, "Age");
+                ui.separator();
+                ui.weak("Click a folder to zoom in, click a file to select it, right-click for more.");
+                return;
+            }
             ui.label("Max danger");
             ui.add(egui::Slider::new(&mut self.max_danger, 0..=100));
             if matches!(self.tab, Tab::Waste | Tab::Map) {
@@ -496,12 +518,94 @@ impl App {
         });
     }
 
+    fn disk_view(&mut self, ui: &mut egui::Ui) {
+        let Some(res) = &self.result else { return };
+        if res.tree.is_empty() {
+            ui.weak("No data.");
+            return;
+        }
+        if self.nav.is_empty() && res.tree.len() == 1 {
+            self.nav.push(0);
+        }
+        // Resolve the current folder; fall back to the top if the path became invalid.
+        let resolved = resolve_nav(&res.tree, &self.nav);
+        if resolved.is_none() {
+            self.nav.clear();
+        }
+        let (children, other, base): (&[Node], u64, PathBuf) = match resolve_nav(&res.tree, &self.nav) {
+            Some((n, p)) => (&n.children[..], n.other, p),
+            None => (&res.tree[..], 0, PathBuf::new()),
+        };
+        let dark = ui.visuals().dark_mode;
+
+        // Breadcrumbs.
+        let mut go_to: Option<usize> = None;
+        ui.horizontal_wrapped(|ui| {
+            if ui.small_button("All disks").clicked() {
+                go_to = Some(0);
+            }
+            let mut node_list: &[Node] = &res.tree;
+            for (depth, &i) in self.nav.iter().enumerate() {
+                let Some(n) = node_list.get(i) else { break };
+                ui.weak(">");
+                if ui.small_button(&n.name).clicked() {
+                    go_to = Some(depth + 1);
+                }
+                node_list = &n.children;
+            }
+            ui.separator();
+            let total: u64 = children.iter().map(|c| c.size).sum::<u64>() + other;
+            ui.weak(format!("{} in this folder", fmt_size(total)));
+        });
+        // Legend.
+        ui.horizontal_wrapped(|ui| match self.disk_color {
+            DiskColor::Type => {
+                for (i, n) in crate::util::CLASS_NAMES.iter().enumerate() {
+                    swatch(ui, class_color(i as u8), n);
+                }
+                swatch(ui, Color32::from_rgb(120, 120, 120), "Small files");
+            }
+            DiskColor::Age => {
+                for (label, d) in [("< 1 month", 10u64), ("< 6 months", 90), ("< 1 year", 270), ("< 2 years", 540), ("older", 900)] {
+                    swatch(ui, age_color(Some(d)), label);
+                }
+            }
+        });
+        ui.add_space(2.0);
+
+        let now = SystemTime::now();
+        let ev = draw_disk_map(ui, children, other, &base, &self.selected, self.disk_color, dark, now, &mut self.ctx_target, !self.nav.is_empty());
+        if let Some(depth) = go_to {
+            if depth == 0 {
+                self.nav.clear();
+            } else {
+                self.nav.truncate(depth);
+            }
+        }
+        match ev {
+            Some(MapEvent::Drill(rel)) => self.nav.extend(rel),
+            Some(MapEvent::Up) => {
+                self.nav.pop();
+                if self.nav.len() == 1 && res.tree.len() == 1 {
+                    self.nav.clear();
+                    self.nav.push(0);
+                }
+            }
+            Some(MapEvent::Toggle(p, s, d)) => toggle_sel(&mut self.selected, &mut self.extra, res, p, s, d),
+            None => {}
+        }
+    }
+
     fn results_table(&mut self, ui: &mut egui::Ui) {
         let Some(res) = &self.result else {
             ui.add_space(40.0);
             ui.vstack_center("Select disks or folders on the left, then press Scan.");
             return;
         };
+        if self.tab == Tab::Disk {
+            self.disk_view(ui);
+            return;
+        }
         let now = SystemTime::now();
         let dark = ui.visuals().dark_mode;
         let mut rows = collect_rows(res, self.tab, self.max_danger, self.category_filter, self.untouched_days, self.min_size_mb, now);
@@ -514,19 +618,20 @@ impl App {
 
         if self.tab == Tab::Map {
             let total: u64 = rows.iter().map(|r| r.size).sum();
-            ui.weak(format!("{} items, {}. Click a tile to select it; hover for details.", rows.len(), fmt_size(total)));
-            if let Some(p) = draw_treemap(ui, &rows, &self.selected, self.color_by_danger, dark) {
-                if !self.selected.remove(&p) {
-                    self.selected.insert(p);
-                }
+            ui.weak(format!("{} items, {}. Click a tile to select it; right-click for more; hover for details.", rows.len(), fmt_size(total)));
+            if let Some(MapEvent::Toggle(p, s, d)) = draw_treemap(ui, &rows, &self.selected, self.color_by_danger, dark, &mut self.ctx_target) {
+                toggle_sel(&mut self.selected, &mut self.extra, res, p, s, d);
             }
             return;
         }
 
-        let (mut col, mut asc) = (self.sort_col, self.sort_asc);
-        sort_rows(&mut rows, col, asc);
+        let mut keys = self.sort_keys.clone();
+        sort_rows(&mut rows, &keys);
         let total: u64 = rows.iter().map(|r| r.size).sum();
-        ui.weak(format!("{} items, {}", rows.len(), fmt_size(total)));
+        ui.horizontal(|ui| {
+            ui.weak(format!("{} items, {}", rows.len(), fmt_size(total)));
+            ui.weak("  |  Sort: click a header. Shift+click adds a secondary sort, Ctrl+click removes one.");
+        });
 
         let mut toggled: Vec<(PathBuf, bool)> = Vec::new();
         let all_selected = rows.iter().all(|r| self.selected.contains(r.path));
@@ -536,7 +641,7 @@ impl App {
             .striped(true)
             .resizable(true)
             .column(Column::exact(28.0))
-            .column(Column::exact(100.0))
+            .column(Column::exact(110.0))
             .column(Column::exact(90.0))
             .column(Column::exact(110.0))
             .column(Column::remainder().clip(true))
@@ -547,10 +652,10 @@ impl App {
                         select_all = Some(on);
                     }
                 });
-                h.col(|ui| sort_header(ui, "Danger", SortCol::Danger, &mut col, &mut asc));
-                h.col(|ui| sort_header(ui, "Size", SortCol::Size, &mut col, &mut asc));
-                h.col(|ui| sort_header(ui, "Last used", SortCol::Last, &mut col, &mut asc));
-                h.col(|ui| sort_header(ui, "Item", SortCol::Name, &mut col, &mut asc));
+                h.col(|ui| sort_header(ui, "Danger", SortCol::Danger, &mut keys));
+                h.col(|ui| sort_header(ui, "Size", SortCol::Size, &mut keys));
+                h.col(|ui| sort_header(ui, "Last used", SortCol::Last, &mut keys));
+                h.col(|ui| sort_header(ui, "Item", SortCol::Name, &mut keys));
             })
             .body(|body| {
                 body.rows(40.0, rows.len(), |mut row| {
@@ -582,14 +687,23 @@ impl App {
                                 ui.painter().rect_filled(sq, 2.0, group_color(r.group));
                                 ui.add(egui::Label::new(RichText::new(&r.title).small().weak()).truncate());
                             });
-                            ui.add(egui::Label::new(r.path.display().to_string()).truncate())
-                                .on_hover_text(r.path.display().to_string());
+                            let resp = ui.add(egui::Label::new(r.path.display().to_string()).truncate().sense(egui::Sense::click()));
+                            resp.clone().on_hover_text(r.path.display().to_string());
+                            resp.context_menu(|ui| {
+                                if ui.button("Open in file explorer").clicked() {
+                                    crate::util::reveal_in_file_manager(r.path);
+                                    ui.close();
+                                }
+                                if ui.button("Copy path").clicked() {
+                                    ui.ctx().copy_text(r.path.display().to_string());
+                                    ui.close();
+                                }
+                            });
                         });
                     });
                 });
             });
-        self.sort_col = col;
-        self.sort_asc = asc;
+        self.sort_keys = keys;
         if let Some(on) = select_all {
             for r in &rows {
                 if on { self.selected.insert(r.path.to_path_buf()); } else { self.selected.remove(r.path); }
@@ -620,6 +734,7 @@ impl App {
             }
             if ui.button("Clear selection").clicked() {
                 self.selected.clear();
+                self.extra.clear();
             }
             ui.separator();
             ui.selectable_value(&mut self.mode, Mode::Trash, "Move to trash");
@@ -809,30 +924,56 @@ fn stat_card(ui: &mut egui::Ui, caption: &str, value: &str, color: Option<Color3
     });
 }
 
-fn sort_header(ui: &mut egui::Ui, name: &str, me: SortCol, col: &mut SortCol, asc: &mut bool) {
-    let active = *col == me;
-    let arrow = if !active { "" } else if *asc { " ↑" } else { " ↓" };
-    let text = RichText::new(format!("{name}{arrow}")).strong();
-    if ui.add(egui::Button::new(text).frame(false)).on_hover_text("Click to sort").clicked() {
-        if active {
-            *asc = !*asc;
+fn sort_header(ui: &mut egui::Ui, name: &str, me: SortCol, keys: &mut Vec<(SortCol, bool)>) {
+    let pos = keys.iter().position(|k| k.0 == me);
+    let mut label = name.to_string();
+    if let Some(p) = pos {
+        label.push_str(if keys[p].1 { " ↑" } else { " ↓" });
+        if keys.len() > 1 {
+            label.push_str(&format!(" {}", p + 1));
+        }
+    }
+    let resp = ui
+        .add(egui::Button::new(RichText::new(label).strong()).frame(false))
+        .on_hover_text("Click: sort by this column\nShift+click: add as secondary sort\nCtrl+click: remove from sort");
+    if resp.clicked() {
+        let (shift, ctrl) = ui.input(|i| (i.modifiers.shift, i.modifiers.command));
+        // Natural first direction: safest / biggest-first would be arguable; use these defaults.
+        let default_asc = !matches!(me, SortCol::Size);
+        if ctrl {
+            if keys.len() > 1 {
+                keys.retain(|k| k.0 != me);
+            }
+        } else if shift {
+            match pos {
+                Some(p) => keys[p].1 = !keys[p].1,
+                None => keys.push((me, default_asc)),
+            }
         } else {
-            *col = me;
-            *asc = matches!(me, SortCol::Name | SortCol::Last); // oldest / A-Z first; big & dangerous first otherwise
+            match pos {
+                Some(0) => keys[0].1 = !keys[0].1,
+                _ => *keys = vec![(me, default_asc)],
+            }
         }
     }
 }
 
-fn sort_rows(rows: &mut [Row], col: SortCol, asc: bool) {
-    match col {
-        SortCol::Danger => rows.sort_by_key(|r| r.danger),
-        SortCol::Size => rows.sort_by_key(|r| r.size),
-        SortCol::Last => rows.sort_by_key(|r| r.last),
-        SortCol::Name => rows.sort_by_cached_key(|r| r.path.to_string_lossy().to_lowercase()),
-    }
-    if !asc {
-        rows.reverse();
-    }
+fn sort_rows(rows: &mut [Row], keys: &[(SortCol, bool)]) {
+    rows.sort_by(|a, b| {
+        for (col, asc) in keys {
+            let o = match col {
+                SortCol::Danger => a.danger.cmp(&b.danger),
+                SortCol::Size => a.size.cmp(&b.size),
+                SortCol::Last => a.last.cmp(&b.last),
+                SortCol::Name => a.path.cmp(b.path),
+            };
+            let o = if *asc { o } else { o.reverse() };
+            if o != std::cmp::Ordering::Equal {
+                return o;
+            }
+        }
+        std::cmp::Ordering::Equal
+    });
 }
 
 fn collect_rows(
@@ -936,14 +1077,15 @@ fn squarify(sizes: &[f64], mut r: egui::Rect) -> Vec<egui::Rect> {
     out
 }
 
-/// Draws the treemap; returns the path of a clicked tile.
+/// Draws the treemap of reclaimable items.
 fn draw_treemap(
     ui: &mut egui::Ui,
     rows: &[Row],
     selected: &HashSet<PathBuf>,
     by_danger: bool,
     dark: bool,
-) -> Option<PathBuf> {
+    ctx_target: &mut Option<CtxTarget>,
+) -> Option<MapEvent> {
     let (resp, painter) = ui.allocate_painter(ui.available_size(), egui::Sense::click());
     let area = resp.rect;
     painter.rect_filled(area, 3.0, ui.visuals().extreme_bg_color);
@@ -995,7 +1137,7 @@ fn draw_treemap(
             if is_hover {
                 hovered = Some(i);
             }
-            let fill = if is_hover { base.gamma_multiply(1.0) } else { base.gamma_multiply(0.82) };
+            let fill = if is_hover { base } else { base.gamma_multiply(0.82) };
             painter.rect_filled(tile, 2.0, fill);
             if selected.contains(r.path) {
                 painter.rect_stroke(tile, 2.0, egui::Stroke::new(2.5, Color32::WHITE), egui::StrokeKind::Inside);
@@ -1018,23 +1160,424 @@ fn draw_treemap(
         }
     }
 
-    let mut clicked = None;
+    let mut event = None;
+    if resp.secondary_clicked() {
+        *ctx_target = hovered.map(|i| CtxTarget { path: rows[i].path.to_path_buf(), size: rows[i].size, danger: rows[i].danger, drill: None });
+    }
     if let Some(i) = hovered {
         let r = &rows[i];
         if resp.clicked() {
-            clicked = Some(r.path.to_path_buf());
+            event = Some(MapEvent::Toggle(r.path.to_path_buf(), r.size, r.danger));
         }
         let level = Level::from_score(r.danger);
-        resp.on_hover_ui_at_pointer(|ui| {
+        resp.clone().on_hover_ui_at_pointer(|ui| {
             ui.set_max_width(420.0);
             ui.strong(r.path.display().to_string());
             ui.label(&r.title);
             ui.label(format!("{}  ·  last used {}", fmt_size(r.size), fmt_age(age_days(r.last, SystemTime::now()))));
             ui.colored_label(danger_color(level, ui.visuals().dark_mode), format!("Danger {} ({})", r.danger, level.label()));
-            ui.weak("Click to select / deselect");
+            ui.weak("Click to select / deselect. Right-click for more.");
         });
     }
-    clicked
+    if let Some(e) = map_context_menu(&resp, ctx_target, selected, false) {
+        event = Some(e);
+    }
+    event
+}
+
+// ---- Full-disk treemap ----------------------------------------------------
+
+#[derive(PartialEq, Clone, Copy)]
+enum DiskColor {
+    Type,
+    Age,
+}
+
+/// What a right-click landed on.
+#[derive(Clone)]
+struct CtxTarget {
+    path: PathBuf,
+    size: u64,
+    danger: u8,
+    /// Relative index path to zoom into (folders with children only).
+    drill: Option<Vec<usize>>,
+}
+
+enum MapEvent {
+    Toggle(PathBuf, u64, u8),
+    Drill(Vec<usize>),
+    Up,
+}
+
+fn toggle_sel(
+    sel: &mut HashSet<PathBuf>,
+    extra: &mut HashMap<PathBuf, (u64, u8)>,
+    res: &ScanResult,
+    path: PathBuf,
+    size: u64,
+    danger: u8,
+) {
+    if sel.remove(&path) {
+        extra.remove(&path);
+        return;
+    }
+    let known = res.findings.iter().any(|f| f.path == path) || res.files.iter().any(|f| f.path == path);
+    if !known {
+        extra.insert(path.clone(), (size, danger));
+    }
+    sel.insert(path);
+}
+
+fn map_context_menu(
+    resp: &egui::Response,
+    target: &Option<CtxTarget>,
+    selected: &HashSet<PathBuf>,
+    can_up: bool,
+) -> Option<MapEvent> {
+    let mut ev = None;
+    resp.context_menu(|ui| match target {
+        None => {
+            ui.weak("Nothing here");
+            if can_up && ui.button("Go up one level").clicked() {
+                ev = Some(MapEvent::Up);
+                ui.close();
+            }
+        }
+        Some(t) => {
+            let name = t.path.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| t.path.display().to_string());
+            ui.label(RichText::new(name).strong());
+            ui.weak(fmt_size(t.size));
+            ui.separator();
+            if ui.button("Open in file explorer").clicked() {
+                crate::util::reveal_in_file_manager(&t.path);
+                ui.close();
+            }
+            if ui.button("Copy path").clicked() {
+                ui.ctx().copy_text(t.path.display().to_string());
+                ui.close();
+            }
+            let sel = selected.contains(&t.path);
+            if ui.button(if sel { "Deselect for cleanup" } else { "Select for cleanup" }).clicked() {
+                ev = Some(MapEvent::Toggle(t.path.clone(), t.size, t.danger));
+                ui.close();
+            }
+            if let Some(d) = &t.drill {
+                if ui.button("Zoom into folder").clicked() {
+                    ev = Some(MapEvent::Drill(d.clone()));
+                    ui.close();
+                }
+            }
+            if can_up && ui.button("Go up one level").clicked() {
+                ev = Some(MapEvent::Up);
+                ui.close();
+            }
+        }
+    });
+    ev
+}
+
+fn class_color(c: u8) -> Color32 {
+    const P: [(u8, u8, u8); 9] = [
+        (128, 134, 144), // other
+        (176, 92, 98),   // video
+        (196, 140, 80),  // audio
+        (88, 150, 120),  // images
+        (150, 112, 168), // archives
+        (82, 128, 178),  // programs
+        (190, 170, 84),  // code & docs
+        (104, 160, 170), // data & models
+        (166, 104, 140), // disk images
+    ];
+    let (r, g, b) = P[(c as usize).min(8)];
+    Color32::from_rgb(r, g, b)
+}
+
+fn age_color(days: Option<u64>) -> Color32 {
+    let t = (days.unwrap_or(730) as f32 / 730.0).clamp(0.0, 1.0);
+    let (a, b) = ((78.0, 140.0, 196.0), (196.0, 128.0, 70.0));
+    Color32::from_rgb(
+        (a.0 + (b.0 - a.0) * t) as u8,
+        (a.1 + (b.1 - a.1) * t) as u8,
+        (a.2 + (b.2 - a.2) * t) as u8,
+    )
+}
+
+fn swatch(ui: &mut egui::Ui, color: Color32, label: &str) {
+    let (r, _) = ui.allocate_exact_size(egui::vec2(9.0, 9.0), egui::Sense::hover());
+    ui.painter().rect_filled(r, 2.0, color);
+    ui.label(RichText::new(label).small());
+    ui.add_space(6.0);
+}
+
+/// Follow a list of child indices from the roots; returns the node and its full path.
+fn resolve_nav<'a>(tree: &'a [Node], nav: &[usize]) -> Option<(&'a Node, PathBuf)> {
+    let (&first, rest) = nav.split_first()?;
+    let mut n = tree.get(first)?;
+    let mut path = PathBuf::from(&n.name);
+    for &i in rest {
+        n = n.children.get(i)?;
+        path.push(&n.name);
+    }
+    Some((n, path))
+}
+
+/// Remove a deleted path from the tree and shrink its ancestors.
+fn remove_from_tree(tree: &mut [Node], path: &Path) {
+    for root in tree.iter_mut() {
+        if let Ok(rel) = path.strip_prefix(&root.name) {
+            let comps: Vec<String> = rel.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
+            if !comps.is_empty() {
+                remove_rec(root, &comps);
+            }
+        }
+    }
+}
+
+fn remove_rec(node: &mut Node, comps: &[String]) -> (u64, u64) {
+    if comps.len() == 1 {
+        if let Some(pos) = node.children.iter().position(|c| c.name == comps[0]) {
+            let c = node.children.remove(pos);
+            node.size = node.size.saturating_sub(c.size);
+            node.files = node.files.saturating_sub(c.files);
+            return (c.size, c.files);
+        }
+        return (0, 0);
+    }
+    if let Some(c) = node.children.iter_mut().find(|c| c.name == comps[0]) {
+        let (s, f) = remove_rec(c, &comps[1..]);
+        node.size = node.size.saturating_sub(s);
+        node.files = node.files.saturating_sub(f);
+        (s, f)
+    } else {
+        (0, 0)
+    }
+}
+
+struct DiskDraw<'a> {
+    painter: egui::Painter,
+    pointer: Option<egui::Pos2>,
+    hover: Option<Vec<usize>>,
+    hover_rect: egui::Rect,
+    by_type: bool,
+    dark: bool,
+    selected: &'a HashSet<PathBuf>,
+}
+
+impl DiskDraw<'_> {
+    fn layout(&mut self, children: &[Node], other: u64, rect: egui::Rect, base: &Path, idx: &mut Vec<usize>, depth: u32) {
+        let mut items: Vec<(usize, f64)> = children
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.size > 0)
+            .map(|(i, c)| (i, c.size as f64))
+            .collect();
+        if other > 0 {
+            items.push((usize::MAX, other as f64));
+        }
+        items.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
+        let sizes: Vec<f64> = items.iter().map(|x| x.1).collect();
+        let rects = squarify(&sizes, rect);
+        let text_on = Color32::from_rgb(245, 245, 245);
+        let font = egui::FontId::proportional(11.0);
+        let now = SystemTime::now();
+
+        for ((i, _), r) in items.iter().zip(rects) {
+            let tile = r.shrink(0.5);
+            if tile.width() < 1.5 || tile.height() < 1.5 {
+                continue;
+            }
+            let hov = self.pointer.is_some_and(|p| tile.contains(p));
+            if *i == usize::MAX {
+                self.painter.rect_filled(tile, 0.0, Color32::from_gray(if self.dark { 70 } else { 170 }).gamma_multiply(0.6));
+                if hov {
+                    idx.push(usize::MAX);
+                    self.hover = Some(idx.clone());
+                    self.hover_rect = tile;
+                    idx.pop();
+                }
+                continue;
+            }
+            let c = &children[*i];
+            idx.push(*i);
+            let expand = matches!(c.kind, Kind::Dir) && !c.children.is_empty() && tile.width() >= 16.0 && tile.height() >= 16.0;
+            if expand {
+                let shade = (depth as u8).min(6) * 5;
+                let bg = if self.dark { Color32::from_gray(34 + shade) } else { Color32::from_gray(226u8.saturating_sub(shade)) };
+                self.painter.rect_filled(tile, 1.0, bg);
+                self.painter.rect_stroke(tile, 1.0, egui::Stroke::new(1.0, Color32::from_gray(if self.dark { 90 } else { 150 })), egui::StrokeKind::Inside);
+                if hov {
+                    self.hover = Some(idx.clone());
+                    self.hover_rect = tile;
+                }
+                let hh = if tile.height() >= 38.0 && tile.width() >= 64.0 { 14.0 } else { 0.0 };
+                if hh > 0.0 {
+                    let col = if self.dark { Color32::from_gray(200) } else { Color32::from_gray(50) };
+                    self.painter.with_clip_rect(tile.shrink(1.0)).text(
+                        tile.left_top() + egui::vec2(4.0, 1.0),
+                        egui::Align2::LEFT_TOP,
+                        format!("{}  {}", c.name, fmt_size(c.size)),
+                        egui::FontId::proportional(10.5),
+                        col,
+                    );
+                }
+                let inner = egui::Rect::from_min_max(
+                    tile.left_top() + egui::vec2(1.5, hh + 1.5),
+                    tile.right_bottom() - egui::vec2(1.5, 1.5),
+                );
+                if inner.width() > 2.0 && inner.height() > 2.0 {
+                    let path = base.join(&c.name);
+                    self.layout(&c.children, c.other, inner, &path, idx, depth + 1);
+                }
+            } else {
+                let color = match &c.kind {
+                    Kind::Waste { group, .. } => group_color(*group as usize),
+                    _ if !self.by_type => age_color(age_days(c.last, now)),
+                    Kind::File { class } => class_color(*class),
+                    Kind::Dir => Color32::from_rgb(100, 112, 128),
+                };
+                let fill = if hov { color } else { color.gamma_multiply(0.85) };
+                self.painter.rect_filled(tile, 1.0, fill);
+                if matches!(c.kind, Kind::Waste { .. }) {
+                    self.painter.rect_stroke(tile, 1.0, egui::Stroke::new(1.5, Color32::from_white_alpha(170)), egui::StrokeKind::Inside);
+                }
+                if hov {
+                    self.hover = Some(idx.clone());
+                    self.hover_rect = tile;
+                }
+                if tile.width() > 56.0 && tile.height() > 28.0 {
+                    let p = self.painter.with_clip_rect(tile.shrink(1.0));
+                    p.text(tile.left_top() + egui::vec2(4.0, 2.0), egui::Align2::LEFT_TOP, &c.name, font.clone(), text_on);
+                    p.text(tile.left_top() + egui::vec2(4.0, 15.0), egui::Align2::LEFT_TOP, fmt_size(c.size), font.clone(), text_on.gamma_multiply(0.8));
+                }
+            }
+            idx.pop();
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_disk_map(
+    ui: &mut egui::Ui,
+    children: &[Node],
+    other: u64,
+    base: &Path,
+    selected: &HashSet<PathBuf>,
+    color: DiskColor,
+    dark: bool,
+    now: SystemTime,
+    ctx_target: &mut Option<CtxTarget>,
+    can_up: bool,
+) -> Option<MapEvent> {
+    let (resp, painter) = ui.allocate_painter(ui.available_size(), egui::Sense::click());
+    let area = resp.rect;
+    painter.rect_filled(area, 3.0, ui.visuals().extreme_bg_color);
+    let mut d = DiskDraw {
+        painter: painter.clone(),
+        pointer: resp.hover_pos(),
+        hover: None,
+        hover_rect: egui::Rect::NOTHING,
+        by_type: color == DiskColor::Type,
+        dark,
+        selected,
+    };
+    let mut idx = Vec::new();
+    d.layout(children, other, area.shrink(2.0), base, &mut idx, 0);
+
+    // Resolve what is under the pointer.
+    struct Hit<'a> {
+        node: Option<&'a Node>,
+        path: PathBuf,
+        idx: Vec<usize>,
+    }
+    let hit: Option<Hit> = d.hover.as_ref().map(|h| {
+        let mut list = children;
+        let mut path = base.to_path_buf();
+        let mut node = None;
+        for &i in h {
+            match list.get(i) {
+                Some(n) => {
+                    path = path.join(&n.name);
+                    list = &n.children;
+                    node = Some(n);
+                }
+                None => {
+                    node = None; // the "small files" bucket
+                    break;
+                }
+            }
+        }
+        Hit { node, path, idx: h.clone() }
+    });
+
+    // Selected outlines + hover outline.
+    for (_, _) in std::iter::empty::<(u8, u8)>() {}
+    if hit.is_some() {
+        painter.rect_stroke(d.hover_rect, 1.0, egui::Stroke::new(2.0, Color32::WHITE), egui::StrokeKind::Inside);
+    }
+    let danger_of = |n: &Node, p: &Path| -> u8 {
+        match &n.kind {
+            Kind::Waste { danger, .. } => *danger,
+            Kind::File { .. } => crate::danger::score_file(p, n.last, now).0,
+            Kind::Dir => 75,
+        }
+    };
+
+    let mut event = None;
+    if resp.secondary_clicked() {
+        *ctx_target = hit.as_ref().map(|h| match h.node {
+            Some(n) => CtxTarget {
+                path: h.path.clone(),
+                size: n.size,
+                danger: danger_of(n, &h.path),
+                drill: (matches!(n.kind, Kind::Dir) && !n.children.is_empty()).then(|| h.idx.clone()),
+            },
+            // "small files" bucket: offer the containing folder.
+            None => CtxTarget { path: h.path.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| base.to_path_buf()), size: other, danger: 75, drill: None },
+        });
+    }
+    if let Some(h) = &hit {
+        let ctrl = ui.input(|i| i.modifiers.command);
+        if let Some(n) = h.node {
+            if resp.clicked() {
+                let drillable = matches!(n.kind, Kind::Dir) && !n.children.is_empty();
+                event = if drillable && !ctrl {
+                    Some(MapEvent::Drill(h.idx.clone()))
+                } else {
+                    Some(MapEvent::Toggle(h.path.clone(), n.size, danger_of(n, &h.path)))
+                };
+            }
+            let sel = selected.contains(&h.path);
+            resp.clone().on_hover_ui_at_pointer(|ui| {
+                ui.set_max_width(460.0);
+                ui.strong(h.path.display().to_string());
+                ui.label(format!("{}  ·  {} files", fmt_size(n.size), n.files));
+                ui.label(format!("Last used {}", fmt_age(age_days(n.last, now))));
+                match &n.kind {
+                    Kind::Waste { danger, .. } => {
+                        ui.colored_label(danger_color(Level::from_score(*danger), dark), format!("Waste candidate, danger {danger}"));
+                    }
+                    Kind::File { class } => {
+                        ui.label(crate::util::CLASS_NAMES[(*class as usize).min(8)]);
+                    }
+                    Kind::Dir => {}
+                }
+                if sel {
+                    ui.strong("Selected for cleanup");
+                }
+            });
+        } else {
+            resp.clone().on_hover_text(format!("{} in many small files", fmt_size(other)));
+        }
+    }
+    // Selected tiles are marked by a header-less outline pass: cheap approximation via hover only,
+    // so the authoritative list of selections lives in the bottom bar.
+    if let Some(e) = map_context_menu(&resp, ctx_target, selected, can_up) {
+        event = Some(e);
+    }
+    if resp.secondary_clicked() && can_up && hit.is_none() {
+        // Right-click on empty space still opens the menu with "Go up".
+    }
+    event
 }
 
 #[cfg(test)]

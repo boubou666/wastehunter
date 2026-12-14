@@ -39,8 +39,33 @@ pub struct FileEntry {
     pub reasons: Vec<String>,
 }
 
+/// Items smaller than this are folded into their parent's `other` bucket to bound memory.
+pub const TREE_MIN: u64 = 1024 * 1024;
+
+#[derive(Clone, Debug)]
+pub enum Kind {
+    Dir,
+    File { class: u8 },
+    /// A directory recognised as waste (not expanded).
+    Waste { group: u8, danger: u8 },
+}
+
+/// Pruned directory tree used for the full-disk treemap. Roots carry their full path as name.
+#[derive(Clone, Debug)]
+pub struct Node {
+    pub name: String,
+    pub kind: Kind,
+    pub size: u64,
+    pub files: u64,
+    pub last: Option<SystemTime>,
+    /// Bytes in children/files too small to be kept as nodes.
+    pub other: u64,
+    pub children: Vec<Node>,
+}
+
 #[derive(Default)]
 pub struct ScanResult {
+    pub tree: Vec<Node>,
     pub findings: Vec<Finding>,
     pub files: Vec<FileEntry>,
     pub total_files: u64,
@@ -125,13 +150,19 @@ pub fn scan(roots: &[PathBuf], progress: &Progress) -> ScanResult {
         files: Mutex::new(Vec::new()),
     };
     let roots = dedupe_roots(roots);
-    roots.par_iter().for_each(|r| walk(r, &ctx));
+    let tree: Vec<Node> = roots
+        .par_iter()
+        .map(|r| walk(r, r.to_string_lossy().into_owned(), &ctx))
+        .collect();
 
     let mut findings = ctx.findings.into_inner().unwrap();
     let mut files = ctx.files.into_inner().unwrap();
     findings.sort_by(|a, b| b.size.cmp(&a.size));
     files.sort_by(|a, b| b.size.cmp(&a.size));
+    let mut tree = tree;
+    tree.sort_by(|a, b| b.size.cmp(&a.size));
     ScanResult {
+        tree,
         findings,
         files,
         total_files: progress.files.load(Ordering::Relaxed),
@@ -141,11 +172,12 @@ pub fn scan(roots: &[PathBuf], progress: &Progress) -> ScanResult {
     }
 }
 
-fn walk(dir: &Path, ctx: &Ctx) {
+fn walk(dir: &Path, name: String, ctx: &Ctx) -> Node {
+    let mut node = Node { name, kind: Kind::Dir, size: 0, files: 0, last: None, other: 0, children: Vec::new() };
     if ctx.progress.cancel.load(Ordering::Relaxed) {
-        return;
+        return node;
     }
-    let Ok(rd) = fs::read_dir(dir) else { return };
+    let Ok(rd) = fs::read_dir(dir) else { return node };
     if let Ok(mut cur) = ctx.progress.current.try_lock() {
         *cur = dir.to_string_lossy().into_owned();
     }
@@ -154,11 +186,14 @@ fn walk(dir: &Path, ctx: &Ctx) {
     let mut names: HashSet<String> = HashSet::new();
     let mut local_files = Vec::new();
     let mut local_findings = Vec::new();
+    let mut kids: Vec<Node> = Vec::new();
     let (mut nfiles, mut nbytes) = (0u64, 0u64);
+    let mut newest: Option<SystemTime> = None;
 
     for entry in rd.flatten() {
         let Ok(ft) = entry.file_type() else { continue };
-        let name = entry.file_name().to_string_lossy().to_lowercase();
+        let fname = entry.file_name().to_string_lossy().into_owned();
+        let name = fname.to_lowercase();
         if ft.is_symlink() {
             names.insert(name);
             continue;
@@ -172,6 +207,21 @@ fn walk(dir: &Path, ctx: &Ctx) {
             nbytes += size;
             let path = entry.path();
             let la = last_activity(&md);
+            newest = newest.max(la);
+            if size >= TREE_MIN {
+                let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+                kids.push(Node {
+                    name: fname,
+                    kind: Kind::File { class: crate::util::file_class(&ext) },
+                    size,
+                    files: 1,
+                    last: la,
+                    other: 0,
+                    children: Vec::new(),
+                });
+            } else {
+                node.other += size;
+            }
             if size >= MIN_LOG_FILE && is_log_like(&name) {
                 let (danger, reasons) = score_file(&path, la, ctx.now);
                 let danger = danger.min(20);
@@ -196,20 +246,23 @@ fn walk(dir: &Path, ctx: &Ctx) {
     ctx.progress.bytes.fetch_add(nbytes, Ordering::Relaxed);
 
     // Split sub-directories into "waste" (measured, not descended) and ordinary ones.
-    let mut descend: Vec<PathBuf> = Vec::new();
+    let mut descend: Vec<(PathBuf, String)> = Vec::new();
     let mut matched: Vec<(PathBuf, &'static crate::rules::Rule)> = Vec::new();
-    for (path, name) in subdirs {
-        if should_skip(&path, &name) {
+    for (path, lname) in subdirs {
+        if should_skip(&path, &lname) {
             continue;
         }
         let sib = |n: &str| names.contains(n);
-        match ctx.rules.find(&path, &name, &sib) {
+        match ctx.rules.find(&path, &lname, &sib) {
             Some(rule) => matched.push((path, rule)),
-            None => descend.push(path),
+            None => {
+                let orig = path.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or(lname);
+                descend.push((path, orig))
+            }
         }
     }
 
-    let measured: Vec<Finding> = matched
+    let measured: Vec<(Finding, Node)> = matched
         .par_iter()
         .filter_map(|(path, rule)| {
             let st = dir_stats(path, ctx);
@@ -217,7 +270,7 @@ fn walk(dir: &Path, ctx: &Ctx) {
                 return None;
             }
             let (danger, reasons) = score_rule(rule, path, st.newest, ctx.now);
-            Some(Finding {
+            let finding = Finding {
                 path: path.clone(),
                 category: rule.category,
                 rule_name: rule.name,
@@ -226,10 +279,24 @@ fn walk(dir: &Path, ctx: &Ctx) {
                 last_activity: st.newest,
                 danger,
                 reasons,
-            })
+            };
+            let group = Category::ALL.iter().position(|c| *c == rule.category).unwrap_or(0) as u8;
+            let node = Node {
+                name: path.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default(),
+                kind: Kind::Waste { group, danger },
+                size: st.size,
+                files: st.files,
+                last: st.newest,
+                other: 0,
+                children: Vec::new(),
+            };
+            Some((finding, node))
         })
         .collect();
-    local_findings.extend(measured);
+    for (f, n) in measured {
+        local_findings.push(f);
+        kids.push(n);
+    }
 
     if !local_findings.is_empty() {
         ctx.findings.lock().unwrap().extend(local_findings);
@@ -237,7 +304,27 @@ fn walk(dir: &Path, ctx: &Ctx) {
     if !local_files.is_empty() {
         ctx.files.lock().unwrap().extend(local_files);
     }
-    descend.par_iter().for_each(|d| walk(d, ctx));
+    let subs: Vec<Node> = descend.par_iter().map(|(d, n)| walk(d, n.clone(), ctx)).collect();
+    kids.extend(subs);
+
+    // Totals first, then prune small children into `other`.
+    node.size = nbytes + kids.iter().filter(|k| !matches!(k.kind, Kind::File { .. })).map(|k| k.size).sum::<u64>();
+    node.files = nfiles + kids.iter().filter(|k| !matches!(k.kind, Kind::File { .. })).map(|k| k.files).sum::<u64>();
+    for k in &kids {
+        if !matches!(k.kind, Kind::File { .. }) {
+            newest = newest.max(k.last);
+        }
+    }
+    node.last = newest;
+    let (keep, small): (Vec<Node>, Vec<Node>) = kids.into_iter().partition(|k| k.size >= TREE_MIN);
+    for k in small {
+        if !matches!(k.kind, Kind::File { .. }) {
+            node.other += k.size;
+        }
+    }
+    node.children = keep;
+    node.children.sort_by(|a, b| b.size.cmp(&a.size));
+    node
 }
 
 fn is_log_like(lower_name: &str) -> bool {
@@ -301,6 +388,8 @@ mod tests {
         fs::File::create(proj.join("target/debug/b.bin")).unwrap().write_all(&[0u8; 2000]).unwrap();
         let p = Progress::default();
         let res = scan(&[tmp.clone()], &p);
+        assert_eq!(res.tree.len(), 1);
+        assert_eq!(res.tree[0].size, 3002); // 1000 + 2000 + package.json (2 bytes)
         let _ = fs::remove_dir_all(&tmp);
         assert_eq!(res.findings.len(), 2, "{:?}", res.findings);
         assert_eq!(res.findings[0].size, 2000);
