@@ -60,6 +60,8 @@ pub struct Node {
     pub last: Option<SystemTime>,
     /// Bytes in children/files too small to be kept as nodes.
     pub other: u64,
+    /// Bytes per file class (see `util::file_class`) for everything below this node.
+    pub cls: [u64; 9],
     pub children: Vec<Node>,
 }
 
@@ -173,7 +175,7 @@ pub fn scan(roots: &[PathBuf], progress: &Progress) -> ScanResult {
 }
 
 fn walk(dir: &Path, name: String, ctx: &Ctx) -> Node {
-    let mut node = Node { name, kind: Kind::Dir, size: 0, files: 0, last: None, other: 0, children: Vec::new() };
+    let mut node = Node { name, kind: Kind::Dir, size: 0, files: 0, last: None, other: 0, cls: [0; 9], children: Vec::new() };
     if ctx.progress.cancel.load(Ordering::Relaxed) {
         return node;
     }
@@ -202,21 +204,25 @@ fn walk(dir: &Path, name: String, ctx: &Ctx) -> Node {
             subdirs.push((entry.path(), name.clone()));
         } else if ft.is_file() {
             let Ok(md) = entry.metadata() else { continue };
-            let size = md.len();
+            let size = crate::util::disk_size(&entry, &md);
             nfiles += 1;
             nbytes += size;
             let path = entry.path();
             let la = last_activity(&md);
             newest = newest.max(la);
+            let class = crate::util::file_class(name.rsplit_once('.').map(|x| x.1).unwrap_or(""));
+            node.cls[class as usize] += size;
             if size >= TREE_MIN {
-                let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+                let mut cls = [0u64; 9];
+                cls[class as usize] = size;
                 kids.push(Node {
                     name: fname,
-                    kind: Kind::File { class: crate::util::file_class(&ext) },
+                    kind: Kind::File { class },
                     size,
                     files: 1,
                     last: la,
                     other: 0,
+                    cls,
                     children: Vec::new(),
                 });
             } else {
@@ -288,6 +294,7 @@ fn walk(dir: &Path, name: String, ctx: &Ctx) -> Node {
                 files: st.files,
                 last: st.newest,
                 other: 0,
+                cls: [0; 9],
                 children: Vec::new(),
             };
             Some((finding, node))
@@ -316,6 +323,11 @@ fn walk(dir: &Path, name: String, ctx: &Ctx) -> Node {
         }
     }
     node.last = newest;
+    for k in kids.iter().filter(|k| !matches!(k.kind, Kind::File { .. })) {
+        for i in 0..9 {
+            node.cls[i] += k.cls[i];
+        }
+    }
     let (keep, small): (Vec<Node>, Vec<Node>) = kids.into_iter().partition(|k| k.size >= TREE_MIN);
     for k in small {
         if !matches!(k.kind, Kind::File { .. }) {
@@ -351,7 +363,7 @@ fn dir_stats(dir: &Path, ctx: &Ctx) -> Stats {
         if ft.is_dir() {
             subdirs.push(entry.path());
         } else if let Ok(md) = entry.metadata() {
-            st.size += md.len();
+            st.size += crate::util::disk_size(&entry, &md);
             st.files += 1;
             let la = last_activity(&md);
             st.newest = match (st.newest, la) {

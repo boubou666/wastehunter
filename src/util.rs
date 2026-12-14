@@ -62,3 +62,44 @@ pub fn reveal_in_file_manager(path: &std::path::Path) {
         let _ = Command::new("xdg-open").arg(dir).spawn();
     }
 }
+
+/// Space a file really occupies on disk. Sparse, compressed and cloud-placeholder files
+/// report a logical length far above their allocation, which would wildly inflate totals.
+pub fn disk_size(entry: &std::fs::DirEntry, md: &std::fs::Metadata) -> u64 {
+    let len = md.len();
+    #[cfg(unix)]
+    {
+        let _ = entry;
+        use std::os::unix::fs::MetadataExt;
+        (md.blocks() * 512).min(len)
+    }
+    #[cfg(windows)]
+    {
+        // The extra syscall is only worth it for big files, where sparse/compressed ones live.
+        if len < 16 * 1024 * 1024 {
+            return len;
+        }
+        allocated_windows(&entry.path()).map_or(len, |a| a.min(len))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = entry;
+        len
+    }
+}
+
+#[cfg(windows)]
+fn allocated_windows(path: &std::path::Path) -> Option<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    unsafe extern "system" {
+        fn GetCompressedFileSizeW(name: *const u16, high: *mut u32) -> u32;
+    }
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    let mut high = 0u32;
+    // SAFETY: `wide` is NUL-terminated and outlives the call; `high` is a valid out pointer.
+    let low = unsafe { GetCompressedFileSizeW(wide.as_ptr(), &mut high) };
+    if low == u32::MAX && std::io::Error::last_os_error().raw_os_error() != Some(0) {
+        return None;
+    }
+    Some(((high as u64) << 32) | low as u64)
+}

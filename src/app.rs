@@ -486,7 +486,7 @@ impl App {
                 ui.selectable_value(&mut self.disk_color, DiskColor::Type, "File type");
                 ui.selectable_value(&mut self.disk_color, DiskColor::Age, "Age");
                 ui.separator();
-                ui.weak("Click a folder to zoom in, click a file to select it, right-click for more.");
+                ui.weak("Click: zoom into the folder under the cursor. Ctrl+click: select a file. Right-click: menu.");
                 return;
             }
             ui.label("Max danger");
@@ -532,9 +532,9 @@ impl App {
         if resolved.is_none() {
             self.nav.clear();
         }
-        let (children, other, base): (&[Node], u64, PathBuf) = match resolve_nav(&res.tree, &self.nav) {
-            Some((n, p)) => (&n.children[..], n.other, p),
-            None => (&res.tree[..], 0, PathBuf::new()),
+        let (children, other, other_cls, base): (&[Node], u64, u8, PathBuf) = match resolve_nav(&res.tree, &self.nav) {
+            Some((n, p)) => (&n.children[..], n.other, residual_class(n), p),
+            None => (&res.tree[..], 0, 0, PathBuf::new()),
         };
         let dark = ui.visuals().dark_mode;
 
@@ -563,7 +563,6 @@ impl App {
                 for (i, n) in crate::util::CLASS_NAMES.iter().enumerate() {
                     swatch(ui, class_color(i as u8), n);
                 }
-                swatch(ui, Color32::from_rgb(120, 120, 120), "Small files");
             }
             DiskColor::Age => {
                 for (label, d) in [("< 1 month", 10u64), ("< 6 months", 90), ("< 1 year", 270), ("< 2 years", 540), ("older", 900)] {
@@ -574,7 +573,7 @@ impl App {
         ui.add_space(2.0);
 
         let now = SystemTime::now();
-        let ev = draw_disk_map(ui, children, other, &base, &self.selected, self.disk_color, dark, now, &mut self.ctx_target, !self.nav.is_empty());
+        let ev = draw_disk_map(ui, children, other, other_cls, &base, &self.selected, self.disk_color, dark, now, &mut self.ctx_target, !self.nav.is_empty());
         if let Some(depth) = go_to {
             if depth == 0 {
                 self.nav.clear();
@@ -1162,7 +1161,7 @@ fn draw_treemap(
 
     let mut event = None;
     if resp.secondary_clicked() {
-        *ctx_target = hovered.map(|i| CtxTarget { path: rows[i].path.to_path_buf(), size: rows[i].size, danger: rows[i].danger, drill: None });
+        *ctx_target = hovered.map(|i| CtxTarget { path: rows[i].path.to_path_buf(), size: rows[i].size, danger: rows[i].danger, zoom: Vec::new() });
     }
     if let Some(i) = hovered {
         let r = &rows[i];
@@ -1199,8 +1198,8 @@ struct CtxTarget {
     path: PathBuf,
     size: u64,
     danger: u8,
-    /// Relative index path to zoom into (folders with children only).
-    drill: Option<Vec<usize>>,
+    /// Folders above the target that can be zoomed into: (name, relative index path).
+    zoom: Vec<(String, Vec<usize>)>,
 }
 
 enum MapEvent {
@@ -1261,9 +1260,9 @@ fn map_context_menu(
                 ev = Some(MapEvent::Toggle(t.path.clone(), t.size, t.danger));
                 ui.close();
             }
-            if let Some(d) = &t.drill {
-                if ui.button("Zoom into folder").clicked() {
-                    ev = Some(MapEvent::Drill(d.clone()));
+            for (name, rel) in t.zoom.iter().take(8) {
+                if ui.button(format!("Zoom into {name}")).clicked() {
+                    ev = Some(MapEvent::Drill(rel.clone()));
                     ui.close();
                 }
             }
@@ -1278,15 +1277,15 @@ fn map_context_menu(
 
 fn class_color(c: u8) -> Color32 {
     const P: [(u8, u8, u8); 9] = [
-        (128, 134, 144), // other
-        (176, 92, 98),   // video
-        (196, 140, 80),  // audio
-        (88, 150, 120),  // images
-        (150, 112, 168), // archives
-        (82, 128, 178),  // programs
-        (190, 170, 84),  // code & docs
-        (104, 160, 170), // data & models
-        (166, 104, 140), // disk images
+        (140, 144, 152), // other
+        (222, 72, 72),   // video
+        (238, 144, 48),  // audio
+        (66, 184, 112),  // images
+        (176, 84, 214),  // archives
+        (64, 112, 232),  // programs
+        (232, 204, 52),  // code & docs
+        (40, 188, 204),  // data & models
+        (232, 70, 160),  // disk images
     ];
     let (r, g, b) = P[(c as usize).min(8)];
     Color32::from_rgb(r, g, b)
@@ -1354,17 +1353,71 @@ fn remove_rec(node: &mut Node, comps: &[String]) -> (u64, u64) {
 }
 
 struct DiskDraw<'a> {
-    painter: egui::Painter,
     pointer: Option<egui::Pos2>,
     hover: Option<Vec<usize>>,
     hover_rect: egui::Rect,
+    top_rect: egui::Rect,
     by_type: bool,
-    dark: bool,
     selected: &'a HashSet<PathBuf>,
+    now: SystemTime,
+    mesh: egui::Mesh,
+    labels: Vec<(egui::Rect, egui::Pos2, String, Color32)>,
+    outlines: Vec<(egui::Rect, Color32, f32)>,
+}
+
+fn shade(c: Color32, f: f32) -> Color32 {
+    let m = |v: u8| (v as f32 * f).clamp(0.0, 255.0) as u8;
+    Color32::from_rgb(m(c.r()), m(c.g()), m(c.b()))
+}
+
+/// Dominant file class among the bytes of `n` not covered by its kept children.
+fn residual_class(n: &Node) -> u8 {
+    let mut rest = n.cls;
+    for k in &n.children {
+        for (r, kc) in rest.iter_mut().zip(k.cls.iter()) {
+            *r = r.saturating_sub(*kc);
+        }
+    }
+    let mut best = 0usize;
+    for i in 1..9 {
+        if rest[i] > rest[best] {
+            best = i;
+        }
+    }
+    best as u8
 }
 
 impl DiskDraw<'_> {
-    fn layout(&mut self, children: &[Node], other: u64, rect: egui::Rect, base: &Path, idx: &mut Vec<usize>, depth: u32) {
+    /// WinDirStat-like "cushion": bright centre, darker edges, light from the top-left.
+    fn cushion(&mut self, rect: egui::Rect, color: Color32) {
+        let base = self.mesh.vertices.len() as u32;
+        if rect.width().min(rect.height()) < 6.0 {
+            let c = shade(color, 0.92);
+            for p in [rect.left_top(), rect.right_top(), rect.left_bottom(), rect.right_bottom()] {
+                self.mesh.colored_vertex(p, c);
+            }
+            self.mesh.add_triangle(base, base + 1, base + 2);
+            self.mesh.add_triangle(base + 1, base + 3, base + 2);
+            return;
+        }
+        let xs = [rect.left(), rect.center().x, rect.right()];
+        let ys = [rect.top(), rect.center().y, rect.bottom()];
+        const BR: [[f32; 3]; 3] = [[0.78, 0.94, 0.72], [0.94, 1.22, 0.82], [0.72, 0.82, 0.54]];
+        for r in 0..3 {
+            for c in 0..3 {
+                self.mesh.colored_vertex(egui::pos2(xs[c], ys[r]), shade(color, BR[r][c]));
+            }
+        }
+        for r in 0..2u32 {
+            for c in 0..2u32 {
+                let i = base + r * 3 + c;
+                self.mesh.add_triangle(i, i + 1, i + 3);
+                self.mesh.add_triangle(i + 1, i + 4, i + 3);
+            }
+        }
+    }
+
+    fn layout(&mut self, children: &[Node], other: u64, other_cls: u8, rect: egui::Rect, base: &Path, idx: &mut Vec<usize>, depth: u32) {
         let mut items: Vec<(usize, f64)> = children
             .iter()
             .enumerate()
@@ -1377,18 +1430,19 @@ impl DiskDraw<'_> {
         items.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
         let sizes: Vec<f64> = items.iter().map(|x| x.1).collect();
         let rects = squarify(&sizes, rect);
-        let text_on = Color32::from_rgb(245, 245, 245);
-        let font = egui::FontId::proportional(11.0);
-        let now = SystemTime::now();
 
         for ((i, _), r) in items.iter().zip(rects) {
-            let tile = r.shrink(0.5);
-            if tile.width() < 1.5 || tile.height() < 1.5 {
+            let tile = r.shrink(0.4);
+            if tile.width() < 1.0 || tile.height() < 1.0 {
                 continue;
             }
             let hov = self.pointer.is_some_and(|p| tile.contains(p));
+            if depth == 0 && hov {
+                self.top_rect = tile;
+            }
             if *i == usize::MAX {
-                self.painter.rect_filled(tile, 0.0, Color32::from_gray(if self.dark { 70 } else { 170 }).gamma_multiply(0.6));
+                let color = if self.by_type { class_color(other_cls) } else { age_color(None) };
+                self.cushion(tile, color);
                 if hov {
                     idx.push(usize::MAX);
                     self.hover = Some(idx.clone());
@@ -1399,55 +1453,39 @@ impl DiskDraw<'_> {
             }
             let c = &children[*i];
             idx.push(*i);
-            let expand = matches!(c.kind, Kind::Dir) && !c.children.is_empty() && tile.width() >= 16.0 && tile.height() >= 16.0;
+            let expand = matches!(c.kind, Kind::Dir) && !c.children.is_empty() && tile.width().min(tile.height()) >= 10.0;
             if expand {
-                let shade = (depth as u8).min(6) * 5;
-                let bg = if self.dark { Color32::from_gray(34 + shade) } else { Color32::from_gray(226u8.saturating_sub(shade)) };
-                self.painter.rect_filled(tile, 1.0, bg);
-                self.painter.rect_stroke(tile, 1.0, egui::Stroke::new(1.0, Color32::from_gray(if self.dark { 90 } else { 150 })), egui::StrokeKind::Inside);
                 if hov {
                     self.hover = Some(idx.clone());
                     self.hover_rect = tile;
                 }
-                let hh = if tile.height() >= 38.0 && tile.width() >= 64.0 { 14.0 } else { 0.0 };
-                if hh > 0.0 {
-                    let col = if self.dark { Color32::from_gray(200) } else { Color32::from_gray(50) };
-                    self.painter.with_clip_rect(tile.shrink(1.0)).text(
-                        tile.left_top() + egui::vec2(4.0, 1.0),
-                        egui::Align2::LEFT_TOP,
-                        format!("{}  {}", c.name, fmt_size(c.size)),
-                        egui::FontId::proportional(10.5),
-                        col,
-                    );
-                }
-                let inner = egui::Rect::from_min_max(
-                    tile.left_top() + egui::vec2(1.5, hh + 1.5),
-                    tile.right_bottom() - egui::vec2(1.5, 1.5),
-                );
-                if inner.width() > 2.0 && inner.height() > 2.0 {
-                    let path = base.join(&c.name);
-                    self.layout(&c.children, c.other, inner, &path, idx, depth + 1);
-                }
+                // A small gutter around each folder is what makes the hierarchy readable.
+                let inset = if tile.width().min(tile.height()) > 16.0 { 1.0 } else { 0.0 };
+                let path = base.join(&c.name);
+                self.layout(&c.children, c.other, residual_class(c), tile.shrink(inset), &path, idx, depth + 1);
             } else {
                 let color = match &c.kind {
                     Kind::Waste { group, .. } => group_color(*group as usize),
-                    _ if !self.by_type => age_color(age_days(c.last, now)),
+                    _ if !self.by_type => age_color(age_days(c.last, self.now)),
                     Kind::File { class } => class_color(*class),
-                    Kind::Dir => Color32::from_rgb(100, 112, 128),
+                    Kind::Dir => class_color(residual_class(c)),
                 };
-                let fill = if hov { color } else { color.gamma_multiply(0.85) };
-                self.painter.rect_filled(tile, 1.0, fill);
-                if matches!(c.kind, Kind::Waste { .. }) {
-                    self.painter.rect_stroke(tile, 1.0, egui::Stroke::new(1.5, Color32::from_white_alpha(170)), egui::StrokeKind::Inside);
-                }
+                self.cushion(tile, color);
                 if hov {
                     self.hover = Some(idx.clone());
                     self.hover_rect = tile;
                 }
-                if tile.width() > 56.0 && tile.height() > 28.0 {
-                    let p = self.painter.with_clip_rect(tile.shrink(1.0));
-                    p.text(tile.left_top() + egui::vec2(4.0, 2.0), egui::Align2::LEFT_TOP, &c.name, font.clone(), text_on);
-                    p.text(tile.left_top() + egui::vec2(4.0, 15.0), egui::Align2::LEFT_TOP, fmt_size(c.size), font.clone(), text_on.gamma_multiply(0.8));
+                if matches!(c.kind, Kind::Waste { .. }) {
+                    self.outlines.push((tile.shrink(0.5), Color32::from_white_alpha(200), 1.5));
+                }
+                if !self.selected.is_empty() && self.selected.contains(&base.join(&c.name)) {
+                    self.outlines.push((tile.shrink(1.0), Color32::WHITE, 2.5));
+                }
+                if tile.width() > 70.0 && tile.height() > 28.0 {
+                    let luma = 0.3 * color.r() as f32 + 0.59 * color.g() as f32 + 0.11 * color.b() as f32;
+                    let col = if luma > 150.0 { Color32::from_black_alpha(220) } else { Color32::from_white_alpha(235) };
+                    self.labels.push((tile, tile.left_top() + egui::vec2(4.0, 2.0), c.name.clone(), col));
+                    self.labels.push((tile, tile.left_top() + egui::vec2(4.0, 15.0), fmt_size(c.size), col.gamma_multiply(0.8)));
                 }
             }
             idx.pop();
@@ -1460,6 +1498,7 @@ fn draw_disk_map(
     ui: &mut egui::Ui,
     children: &[Node],
     other: u64,
+    other_cls: u8,
     base: &Path,
     selected: &HashSet<PathBuf>,
     color: DiskColor,
@@ -1470,35 +1509,53 @@ fn draw_disk_map(
 ) -> Option<MapEvent> {
     let (resp, painter) = ui.allocate_painter(ui.available_size(), egui::Sense::click());
     let area = resp.rect;
-    painter.rect_filled(area, 3.0, ui.visuals().extreme_bg_color);
+    painter.rect_filled(area, 0.0, Color32::from_gray(if dark { 24 } else { 205 }));
     let mut d = DiskDraw {
-        painter: painter.clone(),
         pointer: resp.hover_pos(),
         hover: None,
         hover_rect: egui::Rect::NOTHING,
+        top_rect: egui::Rect::NOTHING,
         by_type: color == DiskColor::Type,
-        dark,
         selected,
+        now,
+        mesh: egui::Mesh::default(),
+        labels: Vec::new(),
+        outlines: Vec::new(),
     };
     let mut idx = Vec::new();
-    d.layout(children, other, area.shrink(2.0), base, &mut idx, 0);
+    d.layout(children, other, other_cls, area.shrink(1.0), base, &mut idx, 0);
 
-    // Resolve what is under the pointer.
+    let mesh = std::mem::take(&mut d.mesh);
+    painter.add(egui::Shape::mesh(mesh));
+    for (rect, color, w) in &d.outlines {
+        painter.rect_stroke(*rect, 0.0, egui::Stroke::new(*w, *color), egui::StrokeKind::Inside);
+    }
+    let font = egui::FontId::proportional(11.0);
+    for (clip, pos, text, col) in &d.labels {
+        painter.with_clip_rect(clip.shrink(1.0)).text(*pos, egui::Align2::LEFT_TOP, text, font.clone(), *col);
+    }
+
+    // Resolve what is under the pointer, plus every folder above it that can be zoomed into.
     struct Hit<'a> {
         node: Option<&'a Node>,
         path: PathBuf,
         idx: Vec<usize>,
+        zoom: Vec<(String, Vec<usize>)>,
     }
     let hit: Option<Hit> = d.hover.as_ref().map(|h| {
         let mut list = children;
         let mut path = base.to_path_buf();
         let mut node = None;
-        for &i in h {
+        let mut zoom = Vec::new();
+        for (depth, &i) in h.iter().enumerate() {
             match list.get(i) {
                 Some(n) => {
                     path = path.join(&n.name);
                     list = &n.children;
                     node = Some(n);
+                    if matches!(n.kind, Kind::Dir) && !n.children.is_empty() {
+                        zoom.push((n.name.clone(), h[..=depth].to_vec()));
+                    }
                 }
                 None => {
                     node = None; // the "small files" bucket
@@ -1506,13 +1563,16 @@ fn draw_disk_map(
                 }
             }
         }
-        Hit { node, path, idx: h.clone() }
+        Hit { node, path, idx: h.clone(), zoom }
     });
 
-    // Selected outlines + hover outline.
-    for (_, _) in std::iter::empty::<(u8, u8)>() {}
-    if hit.is_some() {
-        painter.rect_stroke(d.hover_rect, 1.0, egui::Stroke::new(2.0, Color32::WHITE), egui::StrokeKind::Inside);
+    if let Some(h) = &hit {
+        // Faint outline of the top-level folder a click would zoom into, strong one on the tile itself.
+        if d.top_rect.is_positive() {
+            painter.rect_stroke(d.top_rect, 0.0, egui::Stroke::new(1.5, Color32::from_white_alpha(150)), egui::StrokeKind::Inside);
+        }
+        painter.rect_stroke(d.hover_rect, 0.0, egui::Stroke::new(2.0, Color32::WHITE), egui::StrokeKind::Inside);
+        let _ = h;
     }
     let danger_of = |n: &Node, p: &Path| -> u8 {
         match &n.kind {
@@ -1525,27 +1585,29 @@ fn draw_disk_map(
     let mut event = None;
     if resp.secondary_clicked() {
         *ctx_target = hit.as_ref().map(|h| match h.node {
-            Some(n) => CtxTarget {
-                path: h.path.clone(),
-                size: n.size,
-                danger: danger_of(n, &h.path),
-                drill: (matches!(n.kind, Kind::Dir) && !n.children.is_empty()).then(|| h.idx.clone()),
-            },
+            Some(n) => CtxTarget { path: h.path.clone(), size: n.size, danger: danger_of(n, &h.path), zoom: h.zoom.clone() },
             // "small files" bucket: offer the containing folder.
-            None => CtxTarget { path: h.path.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| base.to_path_buf()), size: other, danger: 75, drill: None },
+            None => CtxTarget {
+                path: h.path.clone(),
+                size: other,
+                danger: 75,
+                zoom: h.zoom.clone(),
+            },
         });
     }
     if let Some(h) = &hit {
-        let ctrl = ui.input(|i| i.modifiers.command);
-        if let Some(n) = h.node {
-            if resp.clicked() {
-                let drillable = matches!(n.kind, Kind::Dir) && !n.children.is_empty();
-                event = if drillable && !ctrl {
-                    Some(MapEvent::Drill(h.idx.clone()))
-                } else {
-                    Some(MapEvent::Toggle(h.path.clone(), n.size, danger_of(n, &h.path)))
-                };
+        if resp.clicked() {
+            let ctrl = ui.input(|i| i.modifiers.command);
+            // Default click: zoom into the top-level folder under the cursor.
+            let first = h.idx.first().and_then(|&i| children.get(i));
+            let drill_first = first.is_some_and(|n| matches!(n.kind, Kind::Dir) && !n.children.is_empty());
+            if !ctrl && drill_first {
+                event = Some(MapEvent::Drill(vec![h.idx[0]]));
+            } else if let Some(n) = h.node {
+                event = Some(MapEvent::Toggle(h.path.clone(), n.size, danger_of(n, &h.path)));
             }
+        }
+        if let Some(n) = h.node {
             let sel = selected.contains(&h.path);
             resp.clone().on_hover_ui_at_pointer(|ui| {
                 ui.set_max_width(460.0);
@@ -1564,18 +1626,14 @@ fn draw_disk_map(
                 if sel {
                     ui.strong("Selected for cleanup");
                 }
+                ui.weak("Click: zoom into folder · Ctrl+click: select · Right-click: menu");
             });
         } else {
-            resp.clone().on_hover_text(format!("{} in many small files", fmt_size(other)));
+            resp.clone().on_hover_text("Many small files");
         }
     }
-    // Selected tiles are marked by a header-less outline pass: cheap approximation via hover only,
-    // so the authoritative list of selections lives in the bottom bar.
     if let Some(e) = map_context_menu(&resp, ctx_target, selected, can_up) {
         event = Some(e);
-    }
-    if resp.secondary_clicked() && can_up && hit.is_none() {
-        // Right-click on empty space still opens the menu with "Go up".
     }
     event
 }
